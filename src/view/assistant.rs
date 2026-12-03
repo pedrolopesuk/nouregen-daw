@@ -232,6 +232,7 @@ impl Workstation {
     }
 
     fn assistant_contents(&mut self, ui: &mut Ui) {
+        use crate::assistant::Mode;
         use icons::Icon;
 
         let palette = control_skin::palette(ui.ctx());
@@ -261,53 +262,102 @@ impl Workstation {
                 )
                 .clicked()
                 {
-                    self.assistant.reset();
+                    self.assistant.reset_conversation();
                 }
             });
         });
 
-        let channel = if self.device_master {
-            Some("Master")
-        } else {
-            self.project
-                .tracks
-                .get(self.track)
-                .map(|track| track.name.as_str())
-        };
-        let clip = self
-            .selection
-            .or_else(|| {
-                (self.view == View::Arrangement)
-                    .then_some(self.arrange.detail)
-                    .flatten()
-            })
-            .and_then(|selection| self.clip(selection));
-        let time = if self.view == View::Arrangement {
-            self.arrange_selected_span().map_or_else(
-                || format!("Cue {}", timecode(self.arrange.cursor.beat)),
-                |range| {
-                    let (start, end) = range.bounds();
-                    format!("{} → {}", timecode(start), timecode(end))
-                },
-            )
-        } else {
-            clip.map_or("Session".into(), |clip| clip.name.clone())
-        };
-        let key = self
-            .project
-            .key
-            .map_or("Key unset".into(), MusicalKey::label);
-        ui.add(
-            egui::Label::new(
-                RichText::new(format!(
-                    "{}  ·  {time}  ·  {key}",
-                    channel.unwrap_or("No channel")
-                ))
-                .size(11.0)
-                .color(palette.ink(MUTED)),
-            )
-            .wrap(),
-        );
+        ui.horizontal(|ui| {
+            let enabled = !self.assistant.busy() && self.assistant.proposal.is_none();
+            for (mode, label, hint) in [
+                (
+                    Mode::Assist,
+                    "Assist",
+                    "Work on the current project and selection",
+                ),
+                (
+                    Mode::Boot,
+                    "Boot",
+                    "Develop a brief together and build a new song",
+                ),
+            ] {
+                if ui
+                    .add_enabled(
+                        enabled,
+                        egui::Button::selectable(self.assistant.mode == mode, label),
+                    )
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    self.assistant.switch_mode(mode);
+                }
+            }
+            if self.assistant.mode == Mode::Boot {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            self.assistant.can_build_boot() && !self.is_recording(),
+                            egui::Button::new("Build draft").selected(true),
+                        )
+                        .on_disabled_hover_text(
+                            "Discuss your idea and respond to Boot before building",
+                        )
+                        .clicked()
+                    {
+                        crate::assistant::Chat::build_boot(self, ui.ctx());
+                    }
+                });
+            }
+        });
+        let mode = self.assistant.mode;
+        if mode == Mode::Boot {
+            caption(ui, "New song · Creative brief");
+        }
+
+        if mode == Mode::Assist {
+            let channel = if self.device_master {
+                Some("Master")
+            } else {
+                self.project
+                    .tracks
+                    .get(self.track)
+                    .map(|track| track.name.as_str())
+            };
+            let clip = self
+                .selection
+                .or_else(|| {
+                    (self.view == View::Arrangement)
+                        .then_some(self.arrange.detail)
+                        .flatten()
+                })
+                .and_then(|selection| self.clip(selection));
+            let time = if self.view == View::Arrangement {
+                self.arrange_selected_span().map_or_else(
+                    || format!("Cue {}", timecode(self.arrange.cursor.beat)),
+                    |range| {
+                        let (start, end) = range.bounds();
+                        format!("{} → {}", timecode(start), timecode(end))
+                    },
+                )
+            } else {
+                clip.map_or("Session".into(), |clip| clip.name.clone())
+            };
+            let key = self
+                .project
+                .key
+                .map_or("Key unset".into(), MusicalKey::label);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{}  ·  {time}  ·  {key}",
+                        channel.unwrap_or("No channel")
+                    ))
+                    .size(11.0)
+                    .color(palette.ink(MUTED)),
+                )
+                .wrap(),
+            );
+        }
         ui.separator();
 
         if self.assistant.show_settings {
@@ -324,20 +374,29 @@ impl Workstation {
         let mut restore = None;
         let mut reuse = None;
         egui::ScrollArea::vertical()
-            .id_salt("assistant-history")
+            .id_salt(("assistant-history", mode))
             .max_height(history_height)
             .auto_shrink([false, false])
             .stick_to_bottom(true)
             .show(ui, |ui| {
-                if self.assistant.messages.is_empty() {
+                if !self.assistant.messages.iter().any(|message| message.mode == mode) {
                     ui.add_space(5.0);
-                    ui.label("Use the current selection or describe where to work.");
-                    for prompt in [
+                    ui.label(if mode == Mode::Boot {
+                        "What kind of track do you want to make?"
+                    } else {
+                        "Use the current selection or describe where to work."
+                    });
+                    let prompts: &[&str] = if mode == Mode::Boot { &[
+                        "Help me sketch a track from a mood",
+                        "I have a genre and a reference in mind",
+                        "Help me find a direction for a DJ track",
+                    ] } else { &[
                         "Write a bassline for this selection",
                         "Create an eight-bar variation",
                         "Review the mix on this channel",
                         "Check stereo balance, mono compatibility and song structure",
-                    ] {
+                    ] };
+                    for &prompt in prompts {
                         if ui.add(egui::Button::new(prompt).wrap()).clicked() {
                             self.assistant.draft = prompt.into();
                             ui.memory_mut(|memory| memory.request_focus(prompt_id));
@@ -345,6 +404,9 @@ impl Workstation {
                     }
                 }
                 for (index, message) in self.assistant.messages.iter().enumerate() {
+                    if message.mode != mode {
+                        continue;
+                    }
                     ui.push_id(index, |ui| {
                         let title = if message.user {
                             "You"
@@ -411,8 +473,12 @@ impl Workstation {
                                         }
                                     });
                                     if matches!(message.review, Some(ReviewState::Proposed)) {
+                                        if mode == Mode::Boot {
+                                            ui.label("Open this draft as a new unsaved project. Ctrl+Z restores the prior arrangement.");
+                                        }
                                         ui.horizontal_wrapped(|ui| {
-                                            if ui.add_enabled(!recording, egui::Button::new("Accept edits").selected(true)).clicked() {
+                                            let label = if mode == Mode::Boot { "Open draft" } else { "Accept edits" };
+                                            if ui.add_enabled(!recording, egui::Button::new(label).selected(true)).clicked() {
                                                 review = Some(true);
                                             }
                                             if ui.button("Discard").clicked() {
@@ -635,7 +701,11 @@ impl Workstation {
                         .frame(false)
                         .margin(Margin::ZERO)
                         .char_limit(6000)
-                        .hint_text("Ask about your project or describe an edit…"),
+                        .hint_text(if self.assistant.mode == crate::assistant::Mode::Boot {
+                            "Describe your track idea or answer Boot…"
+                        } else {
+                            "Ask about your project or describe an edit…"
+                        }),
                 )
                 .on_hover_text("Enter to send ? Shift+Enter for a new line")
             })

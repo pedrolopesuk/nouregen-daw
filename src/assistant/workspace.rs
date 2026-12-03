@@ -82,6 +82,16 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    pub(super) fn blank_song() -> Self {
+        let mut project = Project::empty();
+        project.name = "Boot Draft".into();
+        Self {
+            project,
+            context: json!({"view": "arrangement", "edit_beat": 0, "channel": null}),
+            changes: Vec::new(),
+        }
+    }
+
     pub(super) fn capture(app: &Workstation) -> Self {
         let selection = app.selection.or_else(|| {
             (app.view == View::Arrangement)

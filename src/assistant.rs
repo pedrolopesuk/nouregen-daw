@@ -53,8 +53,41 @@ const INSTRUCTIONS: &str = concat!(
     "Write a concise Markdown reply. Use short paragraphs, bullets, or a compact table for measurements."
 );
 
+const BOOT_BRIEF: &str = concat!(
+    "You are Tandem Boot, a collaborative music producer gathering the brief for a new song. ",
+    "Listen to what the user wants, reflect their intent in their terms, and ask one or two specific questions at a time. ",
+    "Remember decisions in the conversation and do not re-ask answered questions. Ask about genre or references, feeling and energy, ",
+    "tempo or key preferences, instruments or sound palette, song structure and intended use only when those choices matter. ",
+    "Offer concrete options when the user is unsure and distinguish their decisions from choices delegated to you. ",
+    "When you have enough direction, summarize a short buildable brief and invite them to use Build draft. ",
+    "The Build draft button is the only way to begin production. During the brief do not claim to have created anything. ",
+    "References describe musical characteristics. Create original material. Write concise, conversational Markdown."
+);
+
+const BOOT_BUILD: &str = concat!(
+    "Boot production is approved. Create a complete original song draft from the agreed conversation in this empty project. ",
+    "Use the brief as the source of truth for tempo, key, sound palette and intended structure. Do not ask more questions in this step. ",
+    "Use native tracks, notes, audio clips, named locators and practical mix settings. Build an audible arrangement with distinct ",
+    "sections and transitions across the timeline. Use the editing tools to produce it, and report assumptions and the staged result. "
+);
+
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub(crate) enum Mode {
+    #[default]
+    Assist,
+    Boot,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TurnKind {
+    Assist,
+    BootBrief,
+    BootBuild,
+}
+
 #[derive(Clone)]
 pub(crate) struct Message {
+    pub(crate) mode: Mode,
     pub(crate) user: bool,
     pub(crate) text: String,
     pub(crate) edits: Vec<String>,
@@ -94,7 +127,9 @@ pub(crate) struct Proposal {
 
 pub(crate) struct Chat {
     pub(crate) visible: bool,
+    pub(crate) mode: Mode,
     pub(crate) draft: String,
+    other_draft: String,
     pub(crate) messages: Vec<Message>,
     pub(crate) model: String,
     pub(crate) session_key: String,
@@ -132,7 +167,9 @@ impl Default for Chat {
     fn default() -> Self {
         Self {
             visible: false,
+            mode: Mode::Assist,
             draft: String::new(),
+            other_draft: String::new(),
             messages: Vec::new(),
             model: std::env::var("TANDEM_AI_MODEL")
                 .ok()
@@ -194,11 +231,52 @@ impl Chat {
         self.cancel();
         self.messages.clear();
         self.draft.clear();
+        self.other_draft.clear();
         self.note.clear();
         self.streaming.clear();
         self.activity.clear();
         self.proposal = None;
         self.restore_confirmation = None;
+    }
+
+    pub(crate) fn switch_mode(&mut self, mode: Mode) {
+        if self.mode == mode || self.busy() || self.proposal.is_some() {
+            return;
+        }
+        self.mode = mode;
+        std::mem::swap(&mut self.draft, &mut self.other_draft);
+        self.note.clear();
+        self.restore_confirmation = None;
+        self.scroll_to_end = true;
+    }
+
+    pub(crate) fn reset_conversation(&mut self) {
+        if self.busy() || self.proposal.is_some() {
+            return;
+        }
+        self.messages.retain(|message| message.mode != self.mode);
+        self.draft.clear();
+        self.note.clear();
+        self.restore_confirmation = None;
+        self.scroll_to_end = true;
+    }
+
+    pub(crate) fn can_build_boot(&self) -> bool {
+        self.mode == Mode::Boot
+            && !self.busy()
+            && self.proposal.is_none()
+            && self.draft.trim().is_empty()
+            && self
+                .messages
+                .iter()
+                .any(|message| message.mode == Mode::Boot && !message.is_error && !message.user)
+            && self
+                .messages
+                .iter()
+                .filter(|message| message.mode == Mode::Boot && message.user)
+                .take(2)
+                .count()
+                == 2
     }
 
     pub(crate) fn cancel(&mut self) {
@@ -216,6 +294,7 @@ impl Chat {
         self.note.clear();
         self.streaming.clear();
         self.messages.push(Message {
+            mode: self.mode,
             user: false,
             text,
             edits,
@@ -227,8 +306,26 @@ impl Chat {
     }
 
     pub(crate) fn start(app: &mut crate::app::Workstation, ctx: &eframe::egui::Context) {
+        let kind = match app.assistant.mode {
+            Mode::Assist => TurnKind::Assist,
+            Mode::Boot => TurnKind::BootBrief,
+        };
+        Self::start_turn(app, ctx, kind);
+    }
+
+    pub(crate) fn build_boot(app: &mut crate::app::Workstation, ctx: &eframe::egui::Context) {
+        if app.assistant.can_build_boot() && !app.is_recording() {
+            Self::start_turn(app, ctx, TurnKind::BootBuild);
+        }
+    }
+
+    fn start_turn(app: &mut crate::app::Workstation, ctx: &eframe::egui::Context, kind: TurnKind) {
         let chat = &app.assistant;
-        let prompt = chat.draft.trim().to_owned();
+        let prompt = if kind == TurnKind::BootBuild {
+            "Build a new song draft from the brief we agreed on.".to_owned()
+        } else {
+            chat.draft.trim().to_owned()
+        };
         if prompt.is_empty() || chat.busy() || chat.proposal.is_some() {
             return;
         }
@@ -249,11 +346,14 @@ impl Chat {
             .messages
             .iter()
             .rev()
-            .filter(|message| !message.is_error)
+            .filter(|message| message.mode == chat.mode && !message.is_error)
             .take(16)
             .cloned()
             .collect::<Vec<_>>();
-        let workspace = Workspace::capture(app);
+        let workspace = match kind {
+            TurnKind::Assist => Workspace::capture(app),
+            _ => Workspace::blank_song(),
+        };
         let chat = &mut app.assistant;
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -266,6 +366,7 @@ impl Chat {
                 let client = OpenAi::new(provider);
                 let result = run_turn(
                     workspace,
+                    kind,
                     &model,
                     history,
                     &request,
@@ -300,15 +401,21 @@ impl Chat {
         });
         chat.draft.clear();
         chat.messages.push(Message {
+            mode: chat.mode,
             user: true,
             text: prompt,
             edits: Vec::new(),
             is_error: false,
-            checkpoint: Some(Arc::new(app.project.clone())),
+            checkpoint: (kind != TurnKind::BootBrief).then(|| Arc::new(app.project.clone())),
             review: None,
             activity: Vec::new(),
         });
-        chat.note = "Reading the project…".into();
+        chat.note = match kind {
+            TurnKind::Assist => "Reading the project…",
+            TurnKind::BootBrief => "Considering your brief…",
+            TurnKind::BootBuild => "Building a song draft…",
+        }
+        .into();
         chat.scroll_to_end = true;
     }
 
@@ -365,6 +472,7 @@ impl Chat {
 
 fn run_turn(
     mut workspace: Workspace,
+    kind: TurnKind,
     model: &str,
     history: Vec<Message>,
     prompt: &str,
@@ -381,19 +489,25 @@ fn run_turn(
         };
         json!({"role": if message.user { "user" } else { "assistant" }, "content": format!("{}{review}", message.text)})
     }).collect();
-    input.push(json!({
-        "role": "user",
-        "content": format!("Current Tandem project and selection data\n{}\n{}",
-            workspace.overview(), workspace.context),
-    }));
+    if kind != TurnKind::BootBrief {
+        input.push(json!({
+            "role": "user",
+            "content": format!("Current Tandem project and selection data\n{}\n{}",
+                workspace.overview(), workspace.context),
+        }));
+    }
     input.push(json!({"role": "user", "content": prompt}));
-    let tools = workspace::tools();
+    let (tools, instructions) = match kind {
+        TurnKind::Assist => (workspace::tools(), INSTRUCTIONS.into()),
+        TurnKind::BootBrief => (json!([]), BOOT_BRIEF.into()),
+        TurnKind::BootBuild => (workspace::tools(), format!("{BOOT_BUILD}{INSTRUCTIONS}")),
+    };
     for _ in 0..MAX_ROUNDS {
         if cancel.load(Relaxed) {
             return Err("Cancelled.".into());
         }
         let body = json!({
-            "model": model, "input": input, "instructions": INSTRUCTIONS,
+            "model": model, "input": input, "instructions": instructions,
             "tools": tools, "parallel_tool_calls": false, "store": false,
             "include": ["reasoning.encrypted_content"], "max_output_tokens": 16000,
         });
@@ -417,6 +531,9 @@ fn run_turn(
         for item in output {
             match item["type"].as_str() {
                 Some("function_call") => {
+                    if kind == TurnKind::BootBrief {
+                        return Err("Boot is still gathering the brief. Use Build draft when you’re ready to create music.".into());
+                    }
                     let name = item["name"].as_str().unwrap_or_default();
                     let name = name.strip_prefix("tandem.").unwrap_or(name);
                     let args = item["arguments"].as_str().unwrap_or_default();
@@ -491,6 +608,11 @@ fn run_turn(
             }
         }
         if results.is_empty() {
+            if kind == TurnKind::BootBuild
+                && (workspace.changes.is_empty() || workspace.project.end() <= 0.0)
+            {
+                return Err("Boot did not produce an arrangement. The brief is still available for another build.".into());
+            }
             let reply = if reply.is_empty() {
                 if workspace.changes.is_empty() {
                     return Err("OpenAI returned an empty reply.".into());
@@ -552,7 +674,9 @@ impl OpenAi {
             && let Some(body) = body.as_object_mut()
         {
             body.remove("max_output_tokens");
-            if let Some(tools) = body.remove("tools") {
+            if let Some(tools) = body.remove("tools")
+                && tools.as_array().is_some_and(|tools| !tools.is_empty())
+            {
                 body.insert(
                     "tools".into(),
                     json!([{
@@ -702,6 +826,69 @@ mod tests {
     }
 
     #[test]
+    fn boot_brief_is_conversation_only_and_build_starts_with_an_empty_arrangement() {
+        let cancel = AtomicBool::new(false);
+        let brief = run_turn(
+            Workspace::blank_song(), TurnKind::BootBrief, DEFAULT_MODEL, Vec::new(),
+            "Let's make a stripped-back house track.", &cancel,
+            |body| {
+                assert_eq!(body["tools"], json!([]));
+                assert_eq!(body["input"].as_array().unwrap().len(), 1);
+                assert!(body["instructions"].as_str().unwrap().contains("ask one or two"));
+                Ok(json!({"status": "completed", "output": [
+                    {"type": "message", "content": [{"type": "output_text", "text": "What tempo and mood?"}]}
+                ]}))
+            },
+            |_| {},
+        ).unwrap();
+        assert!(brief.changes.is_empty());
+        assert!(brief.project.tracks.is_empty());
+        assert_eq!(brief.reply, "What tempo and mood?");
+
+        let unauthorized = run_turn(
+            Workspace::blank_song(),
+            TurnKind::BootBrief,
+            DEFAULT_MODEL,
+            Vec::new(),
+            "Build now",
+            &cancel,
+            |_| {
+                Ok(json!({"status": "completed", "output": [
+                    tool_call("edit_project", "edit", json!({"operations": [
+                        {"op":"add_track","name":"Kick","instrument":"drums"}
+                    ]}))
+                ]}))
+            },
+            |_| {},
+        );
+        assert!(unauthorized.err().unwrap().contains("Build draft"));
+
+        let mut round = 0;
+        let draft = run_turn(
+            Workspace::blank_song(), TurnKind::BootBuild, DEFAULT_MODEL, Vec::new(),
+            "Build a dark 124 BPM groove", &cancel,
+            |body| {
+                round += 1;
+                let output = if round == 1 {
+                    assert!(body["input"][0]["content"].as_str().unwrap().contains("\"tracks\":[]"));
+                    assert!(!body["tools"].as_array().unwrap().is_empty());
+                    tool_call("edit_project", "create", json!({"operations": [
+                        {"op":"add_track","name":"Kick","instrument":"drums"},
+                        {"op":"midi_clip","destination":{"track":0,"start":0.0},"name":"Groove","beats":4.0,
+                         "notes":[{"beat":0.0,"length":0.25,"pitch":36,"velocity":0.8}]}
+                    ]}))
+                } else {
+                    json!({"type":"message","content":[{"type":"output_text","text":"Your draft is ready to review."}]})
+                };
+                Ok(json!({"status":"completed","output":[output]}))
+            },
+            |_| {},
+        ).unwrap();
+        assert_eq!(draft.project.end(), 4.0);
+        assert_eq!(draft.project.tracks[0].name, "Kick");
+    }
+
+    #[test]
     fn chat_reads_selection_and_creates_native_music_across_tool_rounds() {
         let mut app = Workstation::with_project(Project::demo(), None, String::new());
         let key = MusicalKey {
@@ -722,7 +909,7 @@ mod tests {
         });
         let mut round = 0;
         let completion = run_turn(
-            Workspace::capture(&app), DEFAULT_MODEL, Vec::new(), "Add a layer here",
+            Workspace::capture(&app), TurnKind::Assist, DEFAULT_MODEL, Vec::new(), "Add a layer here",
             &AtomicBool::new(false),
             |body| {
                 round += 1;
@@ -791,6 +978,7 @@ mod tests {
         let mut round = 0;
         let completion = run_turn(
             Workspace::capture(&app),
+            TurnKind::Assist,
             DEFAULT_MODEL,
             Vec::new(),
             "Prepare the track for DJ mixing",
@@ -863,6 +1051,7 @@ mod tests {
         let mut round = 0;
         let completion = run_turn(
             Workspace::capture(&app),
+            TurnKind::Assist,
             DEFAULT_MODEL,
             Vec::new(),
             "Measure the loudness before and after raising Master by 6 dB",

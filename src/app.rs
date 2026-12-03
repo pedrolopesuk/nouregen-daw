@@ -641,18 +641,23 @@ impl Workstation {
         let Some(proposal) = self.assistant.proposal.take() else {
             return;
         };
-        use crate::assistant::ReviewState;
+        use crate::assistant::{Mode, ReviewState};
+        let boot = self.assistant.messages[proposal.message].mode == Mode::Boot;
         let state = if !accept {
             self.assistant.note = "Proposal discarded".into();
             ReviewState::Discarded
-        } else if self.apply_assistant_project(proposal.revision, proposal.project) {
+        } else if self.apply_assistant_project_as(proposal.revision, proposal.project, boot) {
             self.status = format!(
                 "Assistant applied {} edits",
                 self.assistant.messages[proposal.message].edits.len()
             );
             self.assistant.messages[proposal.message].checkpoint =
                 Some(std::sync::Arc::new(self.project.clone()));
-            self.assistant.note = "Edits applied · Ctrl+Z to undo".into();
+            self.assistant.note = if boot {
+                "New unsaved project · Ctrl+Z restores the prior arrangement".into()
+            } else {
+                "Edits applied · Ctrl+Z to undo".into()
+            };
             ReviewState::Applied
         } else {
             self.assistant.note = "Project changed. Request a fresh proposal.".into();
@@ -689,7 +694,16 @@ impl Workstation {
         }
     }
 
-    fn apply_assistant_project(&mut self, revision: u64, mut project: Project) -> bool {
+    fn apply_assistant_project(&mut self, revision: u64, project: Project) -> bool {
+        self.apply_assistant_project_as(revision, project, false)
+    }
+
+    fn apply_assistant_project_as(
+        &mut self,
+        revision: u64,
+        mut project: Project,
+        boot: bool,
+    ) -> bool {
         if self.revision != revision || self.is_recording() {
             return false;
         }
@@ -703,9 +717,22 @@ impl Workstation {
         self.floating_effect = None;
         self.stop_input_monitor();
         self.consolidation = None;
-        project.name.clone_from(&self.project.name);
+        if !boot {
+            project.name.clone_from(&self.project.name);
+        }
         self.edit();
         self.project = project;
+        if boot {
+            self.path = None;
+            self.selection = None;
+            self.arrange = Arranger::default();
+            self.origin = 0.0;
+            self.view = View::Arrangement;
+            self.device_master = false;
+            self.armed_input = None;
+            self.commands.clear();
+            self.command(Command::Reset);
+        }
         self.fix_selection();
         if let Some((selection, name)) = selected
             && self.clip(selection).is_none_or(|clip| clip.name != name)
@@ -718,7 +745,7 @@ impl Workstation {
         self.arrange.preview = None;
         self.arrange.range = None;
         self.arrange.cursor.track = self.track;
-        if empty && !self.project.tracks.is_empty() {
+        if (empty || boot) && !self.project.tracks.is_empty() {
             self.track = 0;
             self.arrange.reveal_track = Some(0);
             if self.project.end() > 0.0 {
@@ -2523,6 +2550,37 @@ pub fn theme(ctx: &Context) {
 #[cfg(test)]
 mod detail_key_tests {
     use super::*;
+
+    #[test]
+    fn opening_a_boot_draft_leaves_the_previous_arrangement_recoverable() {
+        let previous = Project::demo();
+        let mut app = Workstation::with_project(previous.clone(), None, String::new());
+        app.path = Some(PathBuf::from("Existing.tandem"));
+        app.assistant.switch_mode(crate::assistant::Mode::Boot);
+        let mut draft = previous.clone();
+        draft.name = "Boot Draft".into();
+        draft.set_tempo(124.0);
+        app.stage_assistant_completion(
+            app.revision,
+            Ok(crate::assistant::Completion {
+                reply: "Draft ready.".into(),
+                project: draft,
+                changes: vec!["Built arrangement".into()],
+            }),
+        );
+        assert_eq!(
+            app.path.as_deref(),
+            Some(std::path::Path::new("Existing.tandem"))
+        );
+        assert_eq!(app.project.tempo, previous.tempo);
+        app.review_assistant_edits(true);
+        assert!(app.path.is_none());
+        assert_eq!(app.project.name, "Boot Draft");
+        assert_eq!(app.project.tempo, 124.0);
+        app.undo(false);
+        assert_eq!(app.project.name, previous.name);
+        assert_eq!(app.project.tempo, previous.tempo);
+    }
 
     #[test]
     fn assistant_proposals_require_acceptance_and_checkpoints_restore_as_one_undo() {
