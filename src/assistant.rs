@@ -1,4 +1,5 @@
 mod account;
+mod mastering;
 mod synth;
 mod workspace;
 
@@ -72,7 +73,9 @@ const BOOT_BUILD: &str = concat!(
     "Boot production is approved. Create a complete original song draft from the agreed conversation in this empty project. ",
     "Use the brief as the source of truth for tempo, key, sound palette and intended structure. Do not ask more questions in this step. ",
     "Use native tracks, notes, audio clips, named locators and practical mix settings. Build an audible arrangement with distinct ",
-    "sections and transitions across the timeline. Use the editing tools to produce it, and report assumptions and the staged result. "
+    "sections and transitions across the timeline. Use the editing tools to produce it, and report assumptions and the staged result. ",
+    "Tandem will provide a baseline render for a dedicated mix pass, then perform measured loudness maximization. ",
+    "Use the master bus for intentional tonal or dynamics processing only. Leave final gain, limiting, and loudness reporting to Tandem. "
 );
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -506,9 +509,14 @@ fn run_turn(
         TurnKind::BootBrief => (json!([]), BOOT_BRIEF.into()),
         TurnKind::BootBuild => (workspace::tools(), format!("{BOOT_BUILD}{INSTRUCTIONS}")),
     };
-    for _ in 0..MAX_ROUNDS {
+    let mut boot_mix_started = false;
+    let rounds = MAX_ROUNDS + if kind == TurnKind::BootBuild { 8 } else { 0 };
+    for round in 0..rounds {
         if cancel.load(Relaxed) {
             return Err("Cancelled.".into());
+        }
+        if round == MAX_ROUNDS && !boot_mix_started {
+            break;
         }
         let body = json!({
             "model": model, "input": input, "instructions": instructions,
@@ -617,7 +625,23 @@ fn run_turn(
             {
                 return Err("Boot did not produce an arrangement. The brief is still available for another build.".into());
             }
-            let reply = if reply.is_empty() {
+            if kind == TurnKind::BootBuild && !boot_mix_started {
+                progress(Update::Started("Measuring the draft before mixing"));
+                let baseline = workspace.measure_mix("{}", cancel)?;
+                progress(Update::Finished(Ok(baseline["integrated_lufs"]
+                    .as_f64()
+                    .map(|lufs| format!("{lufs:.2} LUFS integrated")))));
+                boot_mix_started = true;
+                input.extend(output.iter().cloned());
+                input.push(json!({
+                    "role": "user",
+                    "content": format!(
+                        "Tandem Boot mix pass. The arrangement is staged. Use this full render to balance the actual tracks for the brief. Review kick and bass masking, percussion and hook levels, stereo stability and output clipping. Inspect individual tracks only where useful. Make supported mix adjustments and preserve the arrangement. Leave final gain and limiting to Tandem. Then summarize the mix and arrangement. Full render measurements:\n{baseline}"
+                    )
+                }));
+                continue;
+            }
+            let mut reply = if reply.is_empty() {
                 if workspace.changes.is_empty() {
                     return Err("OpenAI returned an empty reply.".into());
                 }
@@ -625,6 +649,24 @@ fn run_turn(
             } else {
                 reply.join("\n\n")
             };
+            if kind == TurnKind::BootBuild {
+                progress(Update::Started(
+                    "Maximizing loudness and verifying the master",
+                ));
+                match mastering::finish(&mut workspace, cancel) {
+                    Ok(report) => {
+                        progress(Update::Finished(Ok(Some(
+                            "True peak and clipping verified".into(),
+                        ))));
+                        reply.push_str("\n\n");
+                        reply.push_str(&report);
+                    }
+                    Err(error) => {
+                        progress(Update::Finished(Err(error.clone())));
+                        return Err(error);
+                    }
+                }
+            }
             return Ok(Completion {
                 reply,
                 project: workspace.project,
@@ -926,6 +968,12 @@ mod tests {
                         {"op":"midi_clip","destination":{"track":0,"start":0.0},"name":"Groove","beats":4.0,
                          "notes":[{"beat":0.0,"length":0.25,"pitch":36,"velocity":0.8}]}
                     ]}))
+                } else if round == 3 {
+                    assert!(body["input"].as_array().unwrap().last().unwrap()["content"]
+                        .as_str().unwrap().contains("Full render measurements"));
+                    tool_call("edit_project", "balance", json!({"operations": [
+                        {"op":"mix","track":0,"gain_db":-9.0}
+                    ]}))
                 } else {
                     json!({"type":"message","content":[{"type":"output_text","text":"Your draft is ready to review."}]})
                 };
@@ -935,6 +983,9 @@ mod tests {
         ).unwrap();
         assert_eq!(draft.project.end(), 4.0);
         assert_eq!(draft.project.tracks[0].name, "Kick");
+        assert_eq!(draft.project.tracks[0].gain, -9.0);
+        assert!(draft.reply.contains("Verified master"));
+        assert_eq!(round, 4);
     }
 
     #[test]

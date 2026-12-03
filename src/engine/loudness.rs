@@ -180,6 +180,35 @@ pub(crate) struct MixMeasurements {
     stock_dynamics: Vec<DynamicsReduction>,
 }
 
+impl MixMeasurements {
+    pub(crate) fn mastering_levels(&self) -> Option<MasteringLevels> {
+        Some(MasteringLevels {
+            lufs: self.integrated_lufs?,
+            true_peak: self.true_peak_dbtp.into_iter().flatten().reduce(f64::max)?,
+            pre_clamp_peak: self
+                .peak_before_output_clamp_dbfs
+                .into_iter()
+                .flatten()
+                .reduce(f64::max)?,
+            clipped_samples: self.clipped_output_samples.into_iter().sum(),
+        })
+    }
+
+    pub(crate) fn reduction_at(&self, device: usize) -> f64 {
+        self.stock_dynamics
+            .iter()
+            .find(|item| item.device == device)
+            .map_or(0.0, |item| item.maximum_gain_reduction_db)
+    }
+}
+
+pub(crate) struct MasteringLevels {
+    pub(crate) lufs: f64,
+    pub(crate) true_peak: f64,
+    pub(crate) pre_clamp_peak: f64,
+    pub(crate) clipped_samples: u64,
+}
+
 #[derive(Serialize)]
 struct PhaseWindow {
     start_seconds: f64,

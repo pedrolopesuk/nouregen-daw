@@ -21,7 +21,7 @@ const CHANNELS: usize = TRACK_STEREO + MAX_TRACKS * 2;
 const EXPORT_RATE: u32 = 48_000;
 
 mod loudness;
-pub(crate) use loudness::{analysis_sections, measure_mix};
+pub(crate) use loudness::{MasteringLevels, MixMeasurements, analysis_sections, measure_mix};
 
 #[derive(Clone, Copy)]
 pub enum Command {
