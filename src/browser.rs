@@ -220,7 +220,14 @@ fn read_config<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
 }
 
 pub(crate) fn instrument_name(i: usize) -> &'static str {
-    ["Drum Machine", "Sub Bass", "Glass Chords", "Electric Keys"][i]
+    [
+        "Drum Machine",
+        "Sub Bass",
+        "Glass Chords",
+        "Electric Keys",
+        "Studio Acoustic",
+        "Analog Rhythm",
+    ][i]
 }
 
 pub(crate) fn instrument(i: usize) -> Option<Instrument> {
@@ -688,16 +695,17 @@ impl Browser {
             return Arc::clone(assets);
         }
         let mut system = Vec::new();
-        for (i, name) in (0..Instrument::ALL.len()).map(instrument_name).enumerate() {
+        for (i, instrument) in Instrument::ALL.into_iter().enumerate() {
+            let category = match instrument {
+                instrument if instrument.is_drums() => "Drums",
+                Instrument::Bass => "Bass",
+                _ => "Keys",
+            };
             system.push(Asset {
                 key: AssetKey::Instrument(i),
-                name: name.into(),
+                name: instrument_name(i).into(),
                 location: "Tandem Devices".into(),
-                tags: vec![
-                    "Instrument".into(),
-                    "MIDI".into(),
-                    ["Drums", "Bass", "Keys", "Keys"][i].into(),
-                ],
+                tags: vec!["Instrument".into(), "MIDI".into(), category.into()],
             });
         }
         for (i, device) in crate::core_library::DEVICES.iter().enumerate() {
@@ -716,12 +724,17 @@ impl Browser {
                 ],
             });
         }
-        for (i, &(name, tag, _)) in crate::core_library::SAMPLES.iter().enumerate() {
+        for (i, (name, tag, pack, _)) in crate::core_library::sample_catalog().enumerate() {
             system.push(Asset {
                 key: AssetKey::CoreSample(i),
                 name: name.into(),
-                location: "Foundry Drum Kit".into(),
-                tags: vec!["One-shot".into(), tag.into(), "Core Library".into()],
+                location: pack.into(),
+                tags: vec![
+                    "One-shot".into(),
+                    tag.into(),
+                    pack.into(),
+                    "Core Library".into(),
+                ],
             });
         }
         let mut seen = HashSet::new();

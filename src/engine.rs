@@ -77,12 +77,28 @@ pub struct Snapshot {
 
 impl Snapshot {
     fn new(mut project: Project) -> Self {
+        crate::drum_samples::preload();
         crate::core_library::prepare_midi(&mut project);
         let mut gains = [[0.0; 2]; MAX_TRACKS];
         let mut overlapping = [false; MAX_TRACKS];
         let solo = project.tracks.iter().any(|track| track.solo);
         for (index, track) in project.tracks.iter_mut().enumerate() {
             track.regions.sort_by(|a, b| a.start.total_cmp(&b.start));
+            if track
+                .instrument
+                .is_some_and(|instrument| !crate::drum_samples::mapping(instrument).is_empty())
+            {
+                for clip in track
+                    .regions
+                    .iter_mut()
+                    .map(|r| &mut r.clip)
+                    .chain(track.slots.iter_mut().flatten())
+                {
+                    if let Source::Midi(notes) = &mut clip.source {
+                        notes.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+                    }
+                }
+            }
             overlapping[index] = track
                 .regions
                 .windows(2)
@@ -243,9 +259,20 @@ impl Transport {
             const LENGTH: f32 = 0.25;
             let t = *elapsed;
             let envelope = (t / 0.006).min(1.0) * ((LENGTH - t) / 0.05).clamp(0.0, 1.0);
-            let sample = voice(*instrument, *pitch, t) * envelope * *velocity * 0.24;
-            output[0] += sample;
-            output[1] += sample;
+            let mapping = crate::drum_samples::mapping(*instrument);
+            let samples = if mapping.is_empty() {
+                [voice(*instrument, *pitch, t); 2]
+            } else {
+                mapping
+                    .iter()
+                    .find(|&&(note, _)| note == *pitch)
+                    .map_or([0.0; 2], |&(_, sample)| {
+                        crate::drum_samples::hit(sample, f64::from(t))
+                    })
+            };
+            for (output, sample) in output.iter_mut().zip(samples) {
+                *output += sample * envelope * *velocity * 0.24;
+            }
             *elapsed += 1.0 / rate as f32;
             if *elapsed >= LENGTH {
                 self.preview_note = None;
@@ -669,6 +696,35 @@ pub(crate) fn render_clip(
             let Some(instrument) = instrument else {
                 return [0.0; 2];
             };
+            let map = crate::drum_samples::mapping(instrument);
+            let clip_attack = if clip.offset > 1e-8 {
+                (beat * seconds_per_beat / 0.003).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let clip_release = ((clip.beats - beat) * seconds_per_beat / 0.006).clamp(0.0, 1.0);
+            let boundary = (clip_attack * clip_release) as f32;
+            if !map.is_empty() {
+                let mut signal = [0.0; 2];
+                let cursor = beat + clip.offset;
+                let earliest = cursor - 2.5 / seconds_per_beat;
+                let from = notes.partition_point(|note| note.beat < earliest);
+                for note in notes[from..].iter().take_while(|note| note.beat <= cursor) {
+                    let seconds = (cursor - note.beat) * seconds_per_beat;
+                    if (0.0..2.5).contains(&seconds)
+                        && let Some(&(_, sample)) =
+                            map.iter().find(|&&(pitch, _)| pitch == note.pitch)
+                    {
+                        for (output, input) in signal
+                            .iter_mut()
+                            .zip(crate::drum_samples::hit(sample, seconds))
+                        {
+                            *output += input * note.velocity * boundary;
+                        }
+                    }
+                }
+                return signal;
+            }
             let mut signal = 0.0;
             for note in notes {
                 let local = beat + clip.offset - note.beat;
@@ -679,7 +735,7 @@ pub(crate) fn render_clip(
                     signal += voice(instrument, note.pitch, t) * envelope * note.velocity;
                 }
             }
-            [signal; 2]
+            [signal * boundary; 2]
         }
     }
 }

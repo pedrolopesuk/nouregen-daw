@@ -171,6 +171,8 @@ pub(crate) struct MixMeasurements {
     stereo_full_band: StereoReadings,
     stereo_low_band: StereoReadings,
     stereo_low_pass_hz: f64,
+    low_band_rms_dbfs: [Option<f64>; 2],
+    approximate_low_mid_rms_dbfs: [Option<f64>; 2],
     stereo_by_section: Vec<SectionReadings>,
     worst_active_stereo_second: Option<PhaseWindow>,
     loudest_three_seconds: Option<LoudestWindow>,
@@ -208,7 +210,10 @@ pub(crate) fn measure_mix(
     let mut worst: Option<PhaseWindow> = None;
     const LOW_PASS_HZ: f64 = 120.0;
     let low_step = 1.0 - (-std::f64::consts::TAU * LOW_PASS_HZ / f64::from(EXPORT_RATE)).exp();
+    let upper_step = 1.0 - (-std::f64::consts::TAU * 250.0 / f64::from(EXPORT_RATE)).exp();
     let mut low_state = [0.0; 2];
+    let mut upper_state = [0.0; 2];
+    let mut low_mid_power = StereoPower::default();
     let mut loudest_three_seconds: Option<LoudestWindow> = None;
     let rate = EXPORT_RATE as usize;
     let mut next_window = rate * 3;
@@ -269,7 +274,11 @@ pub(crate) fn measure_mix(
             }
             for channel in 0..2 {
                 low_state[channel] += low_step * (frame[channel] - low_state[channel]);
+                upper_state[channel] += upper_step * (frame[channel] - upper_state[channel]);
             }
+            low_mid_power.push(std::array::from_fn(|channel| {
+                upper_state[channel] - low_state[channel]
+            }));
             stereo.full.push(frame);
             stereo.low.push(low_state);
             section_power[section_index].full.push(frame);
@@ -337,6 +346,10 @@ pub(crate) fn measure_mix(
         stereo_full_band: full_band,
         stereo_low_band: stereo.low.readings(),
         stereo_low_pass_hz: LOW_PASS_HZ,
+        low_band_rms_dbfs: [stereo.low.left, stereo.low.right]
+            .map(|power| dbfs((power / sample_count as f64).sqrt())),
+        approximate_low_mid_rms_dbfs: [low_mid_power.left, low_mid_power.right]
+            .map(|power| dbfs((power / sample_count as f64).sqrt())),
         stereo_by_section: sections
             .into_iter()
             .zip(section_power)

@@ -9,10 +9,22 @@ const PARTIALS: usize = 16;
 #[serde(rename_all = "snake_case")]
 pub(super) enum Patch {
     Riser,
+    Uplifter,
+    Downlifter,
+    Impact,
     Bass,
     Lead,
     Pad,
     Resynth,
+}
+
+impl Patch {
+    pub(super) fn is_transition(self) -> bool {
+        matches!(
+            self,
+            Self::Riser | Self::Uplifter | Self::Downlifter | Self::Impact
+        )
+    }
 }
 
 fn hz(pitch: u8) -> f64 {
@@ -65,6 +77,7 @@ pub(super) fn render(
     beats: f64,
     notes: &[Note],
     source: Option<(&Clip, u8)>,
+    root_pitch: Option<u8>,
     tempo: f64,
 ) -> Result<Clip, String> {
     let seconds_per_beat = 60.0 / tempo;
@@ -75,25 +88,52 @@ pub(super) fn render(
         );
     }
     let mut output = vec![[0.0_f32; 2]; frames];
-    if patch == Patch::Riser {
-        let mut state = 0x93d4_c82b_u32;
-        let mut low = 0.0;
+    if patch.is_transition() {
+        let mut seed = [0x93d4_c82b_u32, 0x3269_9bd1_u32];
+        let mut low = [0.0; 2];
+        let mut high = [0.0; 2];
         let mut phase = 0.0;
+        let mut sub_phase = 0.0;
+        let root = hz(root_pitch.unwrap_or(48));
+        let duration = frames as f64 / f64::from(RATE);
         for (index, frame) in output.iter_mut().enumerate() {
-            let t = index as f64 / frames as f64;
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            let noise = f64::from(state) / f64::from(u32::MAX) * 2.0 - 1.0;
-            let cutoff = 180.0 * 48.0_f64.powf(t);
-            low += (1.0 - (-TAU * cutoff / f64::from(RATE)).exp()) * (noise - low);
-            phase += TAU * 150.0 * 12.0_f64.powf(t) / f64::from(RATE);
-            let envelope = t.powf(1.5) * ((1.0 - t) * 80.0).min(1.0);
-            let tone = 0.22 * phase.sin();
-            *frame = [
-                (envelope * (low * 0.45 + tone)) as f32,
-                (envelope * (low * 0.38 + tone)) as f32,
-            ];
+            let t = index as f64 / (frames - 1).max(1) as f64;
+            let seconds = t * duration;
+            let edges = (seconds / 0.008).min(1.0) * ((duration - seconds) / 0.016).min(1.0);
+            let (sweep, envelope, tonal_weight) = match patch {
+                Patch::Riser => (t, t.powf(1.5), 0.28),
+                Patch::Uplifter => (t.powf(0.7), t.powf(0.9), 0.09),
+                Patch::Downlifter => (1.0 - t, (1.0 - t).powi(3), 0.13),
+                Patch::Impact => ((1.0 - t).powi(3), (-seconds * 4.0).exp() * (1.0 - t), 0.17),
+                _ => unreachable!(),
+            };
+            let above_hz = 210.0 * 8.0_f64.powf(sweep);
+            let below_hz = 550.0 * 24.0_f64.powf(sweep);
+            let pole = |cutoff: f64| 1.0 - (-TAU * cutoff / f64::from(RATE)).exp();
+            phase += TAU * (root * 4.0_f64.powf(sweep)).min(10_000.0) / f64::from(RATE);
+            sub_phase += TAU * (root * 0.5).clamp(28.0, 150.0) / f64::from(RATE);
+            let tone = (phase.sin() + 0.28 * (phase * 2.0).sin()) * tonal_weight;
+            let sub = if patch == Patch::Impact {
+                0.46 * sub_phase.sin() * (-seconds * 9.0).exp()
+            } else {
+                0.0
+            };
+            let mut air = [0.0; 2];
+            for channel in 0..2 {
+                let state = &mut seed[channel];
+                *state ^= *state << 13;
+                *state ^= *state >> 17;
+                *state ^= *state << 5;
+                let noise = f64::from(*state) / f64::from(u32::MAX) * 2.0 - 1.0;
+                low[channel] += pole(above_hz) * (noise - low[channel]);
+                let bright = noise - low[channel];
+                high[channel] += pole(below_hz) * (bright - high[channel]);
+                air[channel] = high[channel];
+            }
+            for (channel, sample) in frame.iter_mut().enumerate() {
+                let texture = air[0] * 0.40 + air[channel] * 0.22;
+                *sample = (edges * (envelope * (tone + texture) + sub)) as f32;
+            }
         }
     } else {
         if notes.is_empty() || notes.len() > 128 {
@@ -190,6 +230,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transition_variants_have_silent_edges_and_distinct_shapes() {
+        let mut samples = Vec::new();
+        for patch in [
+            Patch::Riser,
+            Patch::Uplifter,
+            Patch::Downlifter,
+            Patch::Impact,
+        ] {
+            let clip = render("Transition".into(), patch, 1.0, &[], None, Some(48), 120.0).unwrap();
+            let Source::Audio { frames, .. } = clip.source else {
+                panic!("Expected audio")
+            };
+            assert_eq!(frames[0], [0.0; 2]);
+            assert_eq!(frames.last(), Some(&[0.0; 2]));
+            samples.push(frames[8_700]);
+        }
+        assert!(samples.windows(2).all(|pair| pair[0] != pair[1]));
+    }
+    #[test]
     fn resynthesis_extracts_a_harmonic_and_replays_it_at_the_requested_pitch() {
         let frames: Vec<_> = (0..RATE)
             .map(|i| {
@@ -216,6 +275,7 @@ mod tests {
                 velocity: 1.0,
             }],
             Some((&source, 69)),
+            None,
             120.0,
         )
         .unwrap();

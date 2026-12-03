@@ -34,7 +34,11 @@ const INSTRUCTIONS: &str = concat!(
     "Replace MIDI notes explicitly; copy or move complete clips via their current references. Batch related edits into one ordered edit_project call. ",
     "Appending clips past the end of a track preserves its existing indexes. Reinspect after inserts, moves or removes when you still need shifted references. ",
     "Use short phrases plus copies for repeated material. For a song, build multiple parts with variations, deliberate section changes, useful names, ",
-    "Use synthesize_audio on an audio track for pitched bass, lead, pad, noise risers or harmonic resynthesis of an Arrangement or Session audio clip. Supply MIDI notes for a pitched part; for resynthesis supply the source clip's fundamental MIDI pitch and use notes to replay the extracted timbre. It creates rendered audio clips, not a live instrument. ",
+    "Use synthesize_audio on an audio track for pitched bass, lead or pad, harmonic resynthesis, or transitions. Riser is tonal, uplifter is airy, downlifter recedes, and impact adds a downbeat transient. Transition notes are omitted; root_pitch optionally sets their tonal center. Use different transitions for builds and releases, not one sweep on each section. ",
+    "Inspect the library before choosing sounds. Analog Rhythm and Studio Acoustic are editable MIDI drum kits; use their returned pitch maps. Set tempo before placing beat-aligned audio. ",
+    "For full production or a requested rebuild, plan each section's active layers, roles and transitions. Establish an intentional kick/bass pocket, a clap or backbeat when suitable, contrasting closed/open hats and swung percussion, and a distinct hook, chord, or texture. Introduce and remove layers across phrases, vary accents and use selective fills or silence to mark a return. Sparse sections can be intentional; verify that the main sections have enough contrast, body and continuity for the brief. ",
+    "For long MIDI patterns use midi_clip with phrase_beats and a longer beats value. Send local zero-based beat values, normalized velocities from 0 to 1, and lengths inside the phrase. Use returned track indexes, MIDI tracks for notes and audio tracks for rendered synths or one-shots. Submit section-sized batches so errors do not block the whole song. Read failed calls, correct the cited operation, and confirm that every essential layer exists before handing off. ",
+    "For mixing, decide which tracks own the sub and low mids. On top loops, bright effects and hats, inspect low-band spill, then use High-Pass Filter where the low end isn't serving a role. Start around 100–180 Hz for rumble, or audition a higher cutoff around 180–300 Hz for a dedicated top layer when appropriate. Keep useful body in acoustic percussion, vocals, chords and toms. Re-measure using measure_mix with a track index for the isolated post-fader signal, then verify the full mix. Use brief audio fades on abrupt cuts and recheck clipped samples after adding layers. ",
     "a coherent pocket, and sensible gain staging. Use the catalog to check instruments, sample lengths and exact device parameter ranges. ",
     "For DJ arrangements, build beatmatched, mixable 8-, 16- or 32-bar phrases, with clear intro, main sections, transitions and outro. ",
     "For mixing or mastering a whole song, call measure_mix for a baseline. Use its channel levels and loudest section to guide changes, then measure again after the last edit before reporting a result. ",
@@ -823,6 +827,51 @@ mod tests {
 
     fn tool_call(name: &str, id: &str, arguments: Value) -> Value {
         json!({"type": "function_call", "name": name, "call_id": id, "arguments": arguments.to_string()})
+    }
+
+    #[test]
+    fn sampled_drum_phrases_tile_as_editable_midi_and_explain_bad_pitches() {
+        let mut workspace = Workspace::blank_song();
+        let catalog = workspace.inspect(r#"{"kind":"library"}"#).unwrap();
+        assert_eq!(catalog["samples"].as_array().unwrap().len(), 34);
+        assert_eq!(catalog["drum_maps"].as_array().unwrap().len(), 2);
+        workspace.edit(&json!({"operations": [
+            {"op":"add_track","name":"Club kit","instrument":"analog_drums"},
+            {"op":"midi_clip","destination":{"track":0,"start":0.0},"name":"Four on the floor",
+             "beats":8.0,"phrase_beats":2.0,"notes":[
+                {"beat":0.0,"length":0.125,"pitch":36,"velocity":0.9},
+                {"beat":0.5,"length":0.125,"pitch":42,"velocity":0.5}
+             ]}
+        ]}).to_string()).unwrap();
+        let clip = &workspace.project.tracks[0].regions[0].clip;
+        let Source::Midi(notes) = &clip.source else {
+            panic!("Expected editable notes")
+        };
+        assert_eq!(notes.len(), 8);
+        assert_eq!(notes[7].beat, 6.5);
+        let sum: f32 = (0..400)
+            .map(|frame| {
+                crate::engine::render_clip(
+                    clip,
+                    Some(Instrument::AnalogDrums),
+                    f64::from(frame) / 24_000.0,
+                    120.0,
+                )[0]
+                .abs()
+            })
+            .sum();
+        assert!(sum > 5.0);
+        let bad = workspace
+            .edit(
+                &json!({"operations": [
+                    {"op":"midi_clip","destination":{"track":0,"start":8.0},"name":"Bad hit",
+                     "beats":2.0,"notes":[{"beat":0.0,"length":0.125,"pitch":100,"velocity":0.9}]}
+                ]})
+                .to_string(),
+            )
+            .unwrap_err();
+        assert!(bad.contains("Pitch 100 is unmapped"));
+        assert_eq!(workspace.project.tracks[0].regions.len(), 1);
     }
 
     #[test]

@@ -4964,7 +4964,9 @@ impl Workstation {
             &p,
             highlighted_key,
             keys.is_pointer_button_down_on(),
-            self.project.tracks[selection.track()].instrument == Some(Instrument::Drums),
+            self.project.tracks[selection.track()]
+                .instrument
+                .is_some_and(Instrument::is_drums),
             scale.map(|key| key.root),
             color,
         );

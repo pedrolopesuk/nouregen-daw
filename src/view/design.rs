@@ -777,7 +777,7 @@ pub(super) fn track_icon(p: &Painter, center: Pos2, instrument: Option<Instrumen
                 s,
             ));
         }
-        Some(Instrument::Drums) => {
+        Some(instrument) if instrument.is_drums() => {
             for x in [-3.0, 3.0] {
                 for y in [-3.0, 3.0] {
                     p.rect_filled(

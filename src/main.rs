@@ -6,6 +6,7 @@ mod assistant;
 mod browser;
 mod core_library;
 mod demo;
+mod drum_samples;
 mod effects;
 mod engine;
 mod input;

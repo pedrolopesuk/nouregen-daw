@@ -133,6 +133,16 @@ pub(crate) const DEVICES: &[Device] = &[
             ("Low Width", 0.0, 0.0, 100.0, 0, "%"),
         ],
     },
+    Device {
+        id: "high-pass",
+        name: "High-Pass Filter",
+        family: "Equalizer",
+        midi: false,
+        parameters: &[
+            ("Cutoff", 0.26, 20.0, 600.0, 0, "Hz"),
+            ("Mix", 1.0, 0.0, 100.0, 0, "%"),
+        ],
+    },
 ];
 
 impl Device {
@@ -203,6 +213,7 @@ pub(crate) struct Processor {
     delay_samples: f32,
     room: Option<Box<crate::stock_reverb::Room>>,
     limiter_gain: f32,
+    high_pass_history: [[f32; 4]; 2],
 }
 
 fn gain(db: f32) -> f32 {
@@ -227,6 +238,7 @@ impl Processor {
             room: (device.id == "room-reverb")
                 .then(|| Box::new(crate::stock_reverb::Room::new(rate))),
             limiter_gain: 1.0,
+            high_pass_history: [[0.0; 4]; 2],
         }
     }
 
@@ -235,6 +247,23 @@ impl Processor {
         let pole = |hz: f32| 1.0 - (-TAU * hz.min(self.rate * 0.45) / self.rate).exp();
         let mut minimum_gain = 1.0_f32;
         match self.device.id {
+            "high-pass" => {
+                let (sin, cos) = (TAU * value(0).min(self.rate * 0.45) / self.rate).sin_cos();
+                let alpha = sin * std::f32::consts::FRAC_1_SQRT_2;
+                let norm = 1.0 / (1.0 + alpha);
+                let b0 = (1.0 + cos) * 0.5 * norm;
+                let a1 = -2.0 * cos * norm;
+                let a2 = (1.0 - alpha) * norm;
+                let wet = value(1) * 0.01;
+                for frame in frames {
+                    for (sample, history) in frame.iter_mut().zip(&mut self.high_pass_history) {
+                        let [x1, x2, y1, y2] = *history;
+                        let filtered = b0 * (*sample - 2.0 * x1 + x2) - a1 * y1 - a2 * y2;
+                        *history = [*sample, x1, filtered, y1];
+                        *sample += (filtered - *sample) * wet;
+                    }
+                }
+            }
             "bass-width" => {
                 let step = pole(value(0));
                 let amount = 1.0 - value(1) * 0.01;
@@ -419,7 +448,7 @@ pub(crate) fn prepare_midi(project: &mut Project) {
     }
 }
 
-pub(crate) const SAMPLES: &[(&str, &str, f64)] = &[
+const FOUNDRY: &[(&str, &str, f64)] = &[
     ("Foundry Kick", "Kick", 0.48),
     ("Foundry Snare", "Snare", 0.42),
     ("Foundry Tight Hat", "Hi-hat", 0.11),
@@ -430,12 +459,34 @@ pub(crate) const SAMPLES: &[(&str, &str, f64)] = &[
     ("Foundry Sub Drop", "Bass", 1.2),
 ];
 
+pub(crate) fn sample_catalog()
+-> impl Iterator<Item = (&'static str, &'static str, &'static str, f64)> {
+    FOUNDRY
+        .iter()
+        .map(|&(name, tag, duration)| (name, tag, "Foundry Drum Kit", duration))
+        .chain(
+            crate::drum_samples::BANK
+                .iter()
+                .enumerate()
+                .map(|(index, sample)| {
+                    (
+                        sample.name,
+                        sample.category,
+                        sample.pack,
+                        crate::drum_samples::seconds(index),
+                    )
+                }),
+        )
+}
+
 pub(crate) fn sample(index: usize, tempo: f64) -> Option<Clip> {
     const RATE: u32 = 24_000;
     static BANK: OnceLock<Vec<Arc<Vec<[f32; 2]>>>> = OnceLock::new();
-    let &(name, _, length) = SAMPLES.get(index)?;
+    let Some(&(name, _, length)) = FOUNDRY.get(index) else {
+        return crate::drum_samples::clip(index - FOUNDRY.len(), tempo);
+    };
     let bank = BANK.get_or_init(|| {
-        SAMPLES
+        FOUNDRY
             .iter()
             .enumerate()
             .map(|(id, &(_, _, seconds))| {
@@ -506,6 +557,28 @@ pub(crate) fn sample(index: usize, tempo: f64) -> Option<Clip> {
 mod tests {
     use super::*;
     use crate::project::Instrument;
+
+    #[test]
+    fn high_pass_reduces_sub_energy_and_retains_the_top_end() {
+        let device = DEVICES
+            .iter()
+            .copied()
+            .find(|device| device.id == "high-pass")
+            .unwrap();
+        let effect = device.make(0);
+        let energy = |frequency: f32| {
+            let mut frames: Vec<_> = (0..9_600)
+                .map(|i| [0.25 * (TAU * frequency * i as f32 / 48_000.0).sin(); 2])
+                .collect();
+            Processor::new(device, 48_000).run(&effect, &mut frames);
+            frames[4_800..]
+                .iter()
+                .map(|frame| frame[0] * frame[0])
+                .sum::<f32>()
+        };
+        assert!(energy(35.0) < energy(3_000.0) * 0.01);
+        assert!(energy(3_000.0) > 145.0);
+    }
 
     #[test]
     fn room_reverb_produces_a_stereo_tail_and_limiter_honors_the_ceiling() {

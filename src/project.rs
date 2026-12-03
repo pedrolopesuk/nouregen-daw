@@ -105,9 +105,22 @@ pub enum Instrument {
     Bass,
     Chords,
     Keys,
+    AcousticDrums,
+    AnalogDrums,
 }
 impl Instrument {
-    pub const ALL: [Self; 4] = [Self::Drums, Self::Bass, Self::Chords, Self::Keys];
+    pub const ALL: [Self; 6] = [
+        Self::Drums,
+        Self::Bass,
+        Self::Chords,
+        Self::Keys,
+        Self::AcousticDrums,
+        Self::AnalogDrums,
+    ];
+
+    pub fn is_drums(self) -> bool {
+        matches!(self, Self::Drums | Self::AcousticDrums | Self::AnalogDrums)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -626,7 +639,7 @@ pub(crate) fn demo_midi(name: &str, instrument: Instrument, variant: usize) -> C
         let base = f64::from(bar) * 4.0;
         let root = [33, 36, 38, 31][(variant + bar as usize) % 4];
         match instrument {
-            Instrument::Drums => {
+            Instrument::Drums | Instrument::AcousticDrums | Instrument::AnalogDrums => {
                 for step in 0..8 {
                     let b = base + f64::from(step) * 0.5;
                     if (variant.is_multiple_of(2) && step % 2 == 0)

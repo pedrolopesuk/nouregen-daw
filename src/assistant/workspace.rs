@@ -1,6 +1,6 @@
 use super::synth::{self, Patch};
 use crate::app::{Selection, View, Workstation};
-use crate::core_library::{self, DEVICES, SAMPLES};
+use crate::core_library::{self, DEVICES};
 use crate::effects::MASTER;
 use crate::project::{
     Breakpoint, Clip, Instrument, Locator, MAX_BEAT, MAX_SCENES, MIN_BEATS, MusicalKey, Note,
@@ -385,9 +385,15 @@ impl Workspace {
                     "gain_automation": if track == MASTER { project.lane(track, Parameter::Gain) } else { &[] } }))
             }
             Inspect::Library => Ok(json!({
-                "instruments": ["drums", "bass", "chords", "keys"],
-                "samples": SAMPLES.iter().enumerate().map(|(id, (name, category, seconds))|
-                    json!({"id": id, "name": name, "category": category, "seconds": seconds})).collect::<Vec<_>>(),
+                "instruments": ["drums", "bass", "chords", "keys", "acoustic_drums", "analog_drums"],
+                "drum_maps": ([("acoustic_drums", Instrument::AcousticDrums), ("analog_drums", Instrument::AnalogDrums)]
+                    .into_iter().map(|(instrument, kit)| {
+                        let notes: Vec<_> = crate::drum_samples::mapping(kit).iter().map(|&(pitch, sample)|
+                            json!({"pitch": pitch, "sound": crate::drum_samples::BANK[sample].name})).collect();
+                        json!({"instrument": instrument, "notes": notes})
+                    }).collect::<Vec<_>>()),
+                "samples": core_library::sample_catalog().enumerate().map(|(id, (name, category, pack, seconds))|
+                    json!({"id": id, "name": name, "category": category, "pack": pack, "seconds": seconds})).collect::<Vec<_>>(),
                 "devices": DEVICES.iter().enumerate().map(|(id, device)| {
                     let controls: Vec<_> = device.make(MASTER).controls.into_iter().map(|control| json!({
                         "id": control.id, "name": control.name, "default": control.value,
@@ -404,11 +410,33 @@ impl Workspace {
     pub(super) fn measure_mix(&self, args: &str, cancel: &AtomicBool) -> Result<Value, String> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct Request {}
-        parse::<Request>(args)?;
+        struct Request {
+            track: Option<usize>,
+        }
+        let request = parse::<Request>(args)?;
+        let mut isolated;
+        let target = if let Some(index) = request.track {
+            isolated = self.project.clone();
+            let channel = isolated
+                .tracks
+                .get_mut(index)
+                .ok_or("Track index does not exist")?;
+            channel.mute = false;
+            for (track, channel) in isolated.tracks.iter_mut().enumerate() {
+                channel.solo = track == index;
+            }
+            isolated.master = 0.0;
+            isolated.lane_mut(MASTER, Parameter::Gain).clear();
+            isolated.effects.retain(|effect| effect.target == index);
+            &isolated
+        } else {
+            &self.project
+        };
         let readings =
-            crate::engine::measure_mix(&self.project, cancel).map_err(|error| error.to_string())?;
-        serde_json::to_value(readings).map_err(|error| error.to_string())
+            crate::engine::measure_mix(target, cancel).map_err(|error| error.to_string())?;
+        let mut result = serde_json::to_value(readings).map_err(|error| error.to_string())?;
+        result["isolated_track"] = json!(request.track);
+        Ok(result)
     }
 
     pub(super) fn edit(&mut self, args: &str) -> Result<Value, String> {
@@ -546,6 +574,8 @@ enum Voice {
     Chords,
     Keys,
     Audio,
+    AcousticDrums,
+    AnalogDrums,
 }
 
 impl Voice {
@@ -556,6 +586,8 @@ impl Voice {
             Self::Chords => Some(Instrument::Chords),
             Self::Keys => Some(Instrument::Keys),
             Self::Audio => None,
+            Self::AcousticDrums => Some(Instrument::AcousticDrums),
+            Self::AnalogDrums => Some(Instrument::AnalogDrums),
         }
     }
 }
@@ -597,6 +629,7 @@ enum Operation {
         destination: Placement,
         name: String,
         beats: f64,
+        phrase_beats: Option<f64>,
         notes: Vec<Note>,
     },
     SampleClip {
@@ -612,6 +645,7 @@ enum Operation {
         notes: Option<Vec<Note>>,
         source_clip: Option<ClipRef>,
         source_pitch: Option<u8>,
+        root_pitch: Option<u8>,
     },
     ReplaceMidiNotes {
         clip: ClipRef,
@@ -730,9 +764,43 @@ impl Operation {
                 destination,
                 name,
                 beats,
+                phrase_beats,
                 mut notes,
             } => {
-                validate_notes(&mut notes, beats)?;
+                let instrument = project.tracks.get(destination.track)
+                    .ok_or("Destination track does not exist. Use the track index returned by add_track.")?
+                    .instrument.ok_or("MIDI clips need a MIDI instrument track. Use add_track with a pitched instrument or drum kit.")?;
+                let phrase = phrase_beats.unwrap_or(beats);
+                validate_notes(&mut notes, phrase)?;
+                validate_drum_pitches(instrument, &notes)?;
+                if phrase_beats.is_some() {
+                    if !(phrase..=MAX_BEAT).contains(&beats) {
+                        return Err(
+                            "The clip length in beats must be at least the phrase length.".into(),
+                        );
+                    }
+                    let repeats = (beats / phrase).ceil() as usize;
+                    if repeats > 128 || notes.len().saturating_mul(repeats) > 4096 {
+                        return Err(
+                            "Use at most 128 phrase repeats and 4096 generated notes in a clip."
+                                .into(),
+                        );
+                    }
+                    notes = (0..repeats)
+                        .flat_map(|repeat| {
+                            let offset = repeat as f64 * phrase;
+                            notes.iter().filter_map(move |note| {
+                                let beat = offset + note.beat;
+                                let length = note.length.min(beats - beat);
+                                (length >= MIN_BEATS).then(|| Note {
+                                    beat,
+                                    length,
+                                    ..note.clone()
+                                })
+                            })
+                        })
+                        .collect();
+                }
                 let name = label(&name)?;
                 let reference = place(
                     project,
@@ -763,6 +831,7 @@ impl Operation {
                 notes,
                 source_clip,
                 source_pitch,
+                root_pitch,
             } => {
                 let mut notes = notes.unwrap_or_default();
                 validate_notes(&mut notes, beats)?;
@@ -788,12 +857,32 @@ impl Operation {
                     }
                 };
                 let name = label(&name)?;
-                let clip =
-                    synth::render(name.clone(), patch, beats, &notes, source, project.tempo)?;
+                if root_pitch.is_some_and(|pitch| pitch > 127 || !patch.is_transition()) {
+                    return Err(
+                        "root_pitch is a MIDI note number (0–127) for transition patches only."
+                            .into(),
+                    );
+                }
+                let clip = synth::render(
+                    name.clone(),
+                    patch,
+                    beats,
+                    &notes,
+                    source,
+                    root_pitch,
+                    project.tempo,
+                )?;
                 let reference = place(project, destination, clip)?;
                 return Ok((format!("Synthesized {name}"), reference.json()));
             }
             Self::ReplaceMidiNotes { clip, mut notes } => {
+                if let Some(instrument) = project
+                    .tracks
+                    .get(clip.track)
+                    .and_then(|track| track.instrument)
+                {
+                    validate_drum_pitches(instrument, &notes)?;
+                }
                 let region = clip
                     .get_mut(project)
                     .ok_or("Clip reference does not exist")?;
@@ -844,7 +933,7 @@ impl Operation {
                 let (start, current) = clip.get(project).ok_or("Clip reference does not exist")?;
                 subrange(current.beats, from, to)?;
                 let start = start.unwrap_or(0.0);
-                let trimmed = crate::arranger::resize(
+                let mut trimmed = crate::arranger::resize(
                     &Region {
                         start,
                         clip: current.clone(),
@@ -853,6 +942,19 @@ impl Operation {
                     start + to,
                     tempo,
                 );
+                if matches!(trimmed.clip.source, Source::Audio { .. }) {
+                    let fade = (trimmed.clip.beats * 60.0 / tempo * 0.25).min(0.004);
+                    if from > 0.0 && trimmed.clip.fade_left() <= 0.0 {
+                        trimmed.clip.fade_in = fade;
+                        trimmed.clip.fade_in_elapsed = 0.0;
+                        trimmed.clip.fade_shape[0] = 0.0;
+                    }
+                    if to < current.beats && trimmed.clip.fade_right() <= 0.0 {
+                        trimmed.clip.fade_out = fade;
+                        trimmed.clip.fade_out_elapsed = 0.0;
+                        trimmed.clip.fade_shape[1] = 0.0;
+                    }
+                }
                 let channel = &mut project.tracks[clip.track];
                 let name = trimmed.clip.name.clone();
                 match clip.location {
@@ -1152,18 +1254,54 @@ fn validate_notes(notes: &mut [Note], beats: f64) -> Result<(), String> {
     if !(MIN_BEATS..=MAX_BEAT).contains(&beats) || notes.len() > 4096 {
         return Err("MIDI clip length or note count is out of range".into());
     }
-    if notes.iter().any(|note| {
-        !(0.0..beats).contains(&note.beat)
-            || !(MIN_BEATS..=beats).contains(&note.length)
-            || note.beat + note.length > beats + 1e-9
-            || note.pitch > 127
-            || !(0.0..=1.0).contains(&note.velocity)
-    }) {
-        return Err(
-            "Every note must fit the clip and use MIDI pitches 0–127 and velocities 0–1".into(),
-        );
+    for (index, note) in notes.iter_mut().enumerate() {
+        let error = if !(0.0..beats).contains(&note.beat) {
+            Some("beat must be zero-based and local to the clip")
+        } else if !note.length.is_finite()
+            || note.length < MIN_BEATS
+            || note.beat + note.length > beats + 1e-7
+        {
+            Some("length must be positive and beat + length must fit the clip")
+        } else if note.pitch > 127 {
+            Some("pitch must be a MIDI number from 0 to 127")
+        } else if !(0.0..=1.0).contains(&note.velocity) {
+            Some("velocity must be normalized to 0–1")
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            return Err(format!(
+                "MIDI note {} (beat {}, length {}, pitch {}, velocity {}) in a {beats}-beat clip: {error}.",
+                index + 1,
+                note.beat,
+                note.length,
+                note.pitch,
+                note.velocity,
+            ));
+        }
+        note.length = note.length.min(beats - note.beat);
     }
     notes.sort_by(|a, b| a.beat.total_cmp(&b.beat).then(a.pitch.cmp(&b.pitch)));
+    Ok(())
+}
+
+fn validate_drum_pitches(instrument: Instrument, notes: &[Note]) -> Result<(), String> {
+    let map = crate::drum_samples::mapping(instrument);
+    if !map.is_empty()
+        && let Some(note) = notes
+            .iter()
+            .find(|note| !map.iter().any(|&(pitch, _)| pitch == note.pitch))
+    {
+        let pitches = map
+            .iter()
+            .map(|&(pitch, _)| pitch.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "Pitch {} is unmapped in this drum kit. Supported pitches: {pitches}.",
+            note.pitch
+        ));
+    }
     Ok(())
 }
 
@@ -1291,12 +1429,12 @@ pub(super) fn tools() -> Value {
         operation(
             "add_track",
             &["name", "instrument"],
-            json!({"name": string, "instrument": {"enum": ["drums", "bass", "chords", "keys", "audio"]}, "gain_db": number, "pan": number}),
+            json!({"name": string, "instrument": {"enum": ["drums", "bass", "chords", "keys", "audio", "acoustic_drums", "analog_drums"]}, "gain_db": number, "pan": number}),
         ),
         operation(
             "midi_clip",
             &["destination", "name", "beats", "notes"],
-            json!({"destination": destination, "name": string, "beats": number, "notes": notes}),
+            json!({"destination": destination, "name": string, "beats": number, "phrase_beats": number, "notes": notes}),
         ),
         operation(
             "sample_clip",
@@ -1307,7 +1445,8 @@ pub(super) fn tools() -> Value {
             "synthesize_audio",
             &["destination", "name", "patch", "beats"],
             json!({"destination": destination, "name": string, "beats": number, "notes": notes,
-                "patch": {"enum": ["riser", "bass", "lead", "pad", "resynth"]},
+                "patch": {"enum": ["riser", "uplifter", "downlifter", "impact", "bass", "lead", "pad", "resynth"]},
+                "root_pitch": {"type": "integer", "minimum": 0, "maximum": 127},
                 "source_clip": reference, "source_pitch": {"type": "integer", "minimum": 0, "maximum": 127}}),
         ),
         operation(
@@ -1386,8 +1525,8 @@ pub(super) fn tools() -> Value {
           "description": "Perform ordered DAW operations atomically in the turn's working copy. Read the output before giving the user a completion report. Each successful call sees earlier changes.",
           "parameters": object(&["operations"], json!({"operations": array(json!({"anyOf": operations}))})) },
         { "type": "function", "name": "measure_mix", "strict": false,
-          "description": "Render the working arrangement and measure LUFS, loudness range, true peak, clipping, RMS, dynamics reduction and stereo compatibility. Reports correlation, side-energy fraction, channel balance and mono fold-down for master, sections and tracks, with a 120 Hz low-band analysis on master and sections. Read-only. Channel pairs are [left, right]; null means unavailable.",
-          "parameters": object(&[], json!({})) },
+          "description": "Render the working arrangement and measure LUFS, peak, clipping, dynamics and stereo. Optional track isolates one track post-fader and pre-master for low-band and low-mid diagnosis. Read-only. Stereo channel pairs are [left, right].",
+          "parameters": object(&[], json!({"track": integer})) },
     ])
 }
 
