@@ -1,0 +1,1390 @@
+use super::synth::{self, Patch};
+use crate::app::{Selection, View, Workstation};
+use crate::core_library::{self, DEVICES, SAMPLES};
+use crate::effects::MASTER;
+use crate::project::{
+    Breakpoint, Clip, Instrument, Locator, MAX_BEAT, MAX_SCENES, MIN_BEATS, MusicalKey, Note,
+    Parameter, Project, Region, Source, Track,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::sync::atomic::AtomicBool;
+
+const MAX_OPERATIONS: usize = 96;
+const REGION_PAGE: usize = 48;
+const ARRANGEMENT_PAGE: usize = 96;
+const NOTE_PAGE: usize = 128;
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Location {
+    Arrangement,
+    Session,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClipRef {
+    track: usize,
+    location: Location,
+    index: usize,
+}
+
+impl From<Selection> for ClipRef {
+    fn from(value: Selection) -> Self {
+        let (track, location, index) = match value {
+            Selection::Region(track, region) => (track, Location::Arrangement, region),
+            Selection::Slot(track, scene) => (track, Location::Session, scene),
+        };
+        Self {
+            track,
+            location,
+            index,
+        }
+    }
+}
+
+impl ClipRef {
+    fn get(self, project: &Project) -> Option<(Option<f64>, &Clip)> {
+        let channel = project.tracks.get(self.track)?;
+        match self.location {
+            Location::Arrangement => {
+                let region = channel.regions.get(self.index)?;
+                Some((Some(region.start), &region.clip))
+            }
+            Location::Session => Some((None, channel.slots.get(self.index)?.as_ref()?)),
+        }
+    }
+
+    fn get_mut(self, project: &mut Project) -> Option<&mut Clip> {
+        let channel = project.tracks.get_mut(self.track)?;
+        match self.location {
+            Location::Arrangement => Some(&mut channel.regions.get_mut(self.index)?.clip),
+            Location::Session => channel.slots.get_mut(self.index)?.as_mut(),
+        }
+    }
+
+    fn json(self) -> Value {
+        json!({
+            "track": self.track,
+            "location": match self.location {
+                Location::Arrangement => "arrangement", Location::Session => "session"
+            },
+            "index": self.index,
+        })
+    }
+}
+
+pub(super) struct Workspace {
+    pub(super) project: Project,
+    pub(super) context: Value,
+    pub(super) changes: Vec<String>,
+}
+
+impl Workspace {
+    pub(super) fn capture(app: &Workstation) -> Self {
+        let selection = app.selection.or_else(|| {
+            (app.view == View::Arrangement)
+                .then_some(app.arrange.detail)
+                .flatten()
+        });
+        let clip = selection.and_then(|selection| {
+            let reference = ClipRef::from(selection);
+            reference.get(&app.project).map(|(start, clip)| {
+                let mut info = describe_clip(reference, start, clip);
+                let picked = if app.midi.active == Some(selection) {
+                    app.midi.picked.as_slice()
+                } else {
+                    &[]
+                };
+                let [notes, next] = note_page(clip, 0, picked);
+                info["notes"] = notes;
+                info["next_note_offset"] = next;
+                info
+            })
+        });
+        let arrangement_span = (app.view == View::Arrangement)
+            .then(|| app.arrange_selected_span())
+            .flatten()
+            .map(|span| {
+                let (start, end) = span.bounds();
+                json!({
+                    "start": start,
+                    "end": end,
+                    "tracks": [*span.tracks().start(), *span.tracks().end()],
+                })
+            });
+        let channel = if app.device_master {
+            Some(MASTER)
+        } else {
+            (app.track < app.project.tracks.len()).then_some(app.track)
+        };
+        let meters = app.engine.as_ref().zip(channel).map(|(engine, track)| {
+            let peaks = if track == MASTER {
+                engine.meter.master_stereo()
+            } else {
+                engine.meter.track_stereo(track)
+            };
+            json!({ "peak_linear": peaks, "rms_linear": engine.meter.stereo_rms(track) })
+        });
+        Self {
+            project: app.project.clone(),
+            context: json!({
+                "view": if app.view == View::Arrangement { "arrangement" } else { "session" },
+                "channel": channel,
+                "post_fader_levels": meters,
+                "edit_beat": app.arrange.cursor.beat,
+                "playhead_beat": app.beat(),
+                "playing": app.playing(),
+                "arrangement_selection": arrangement_span,
+                "clip": clip,
+                "grid_mode": app.arrange.grid.label(),
+                "grid_step_beats": app.arrange.grid.step(app.zoom),
+                "midi_grid_step_beats": app.midi.step,
+            }),
+            changes: Vec::new(),
+        }
+    }
+
+    pub(super) fn overview(&self) -> Value {
+        let project = &self.project;
+        let tracks: Vec<_> = project
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(index, track)| {
+                json!({
+                    "index": index, "name": track.name, "instrument": track.instrument,
+                    "gain_db": track.gain, "pan": track.pan, "mute": track.mute,
+                    "solo": track.solo, "arrangement_clips": track.regions.len(),
+                    "session_clips": track.slots.iter().flatten().count(),
+                })
+            })
+            .collect();
+        json!({
+            "name": project.name,
+            "tempo": project.tempo,
+            "key": project.key,
+            "key_label": project.key.map(MusicalKey::label),
+            "end_beat": project.end(),
+            "loop": {"enabled": project.loop_on, "start": project.loop_start, "end": project.loop_end},
+            "meter": "4/4",
+            "tracks": tracks,
+            "master": {"index": MASTER, "gain_db": project.master},
+            "scenes": project.scenes,
+            "locators": project.locators,
+        })
+    }
+
+    pub(super) fn inspect(&self, args: &str) -> Result<Value, String> {
+        let request: Inspect = parse(args)?;
+        let project = &self.project;
+        match request {
+            Inspect::Overview => Ok(self.overview()),
+            Inspect::Selection => Ok(self.context.clone()),
+            Inspect::Spatial => Ok(json!({
+                "render_layout": { "name": "stereo", "channels": ["left", "right"] },
+                "analysis": { "mono_fold_down": "(L+R)/2", "low_band": "120 Hz one-pole low-pass", "phase_window_seconds": 1 },
+                "dolby_atmos": {
+                    "native_authoring": false, "beds": false, "objects": false,
+                    "renderer_connected": false, "binaural_render": false, "adm_bwf_export": false
+                }
+            })),
+            Inspect::Structure { offset } => {
+                let sections = crate::engine::analysis_sections(project);
+                let offset = offset.unwrap_or(0);
+                let page: Vec<_> = sections.iter().skip(offset).take(16).map(|section| {
+                    let tracks: Vec<_> = project.tracks.iter().enumerate().filter_map(|(track, channel)| {
+                        let clips: Vec<_> = channel.regions.iter().filter(|region| {
+                            region.clip.enabled && region.start < section.end_beat
+                                && region.start + region.clip.beats > section.start_beat
+                        }).collect();
+                        if clips.is_empty() {
+                            return None;
+                        }
+                        let mut names: Vec<_> = clips.iter().map(|region| region.clip.name.as_str()).collect();
+                        names.sort_unstable();
+                        names.dedup();
+                        names.truncate(8);
+                        let first = clips.iter().map(|clip| clip.start).fold(section.end_beat, f64::min);
+                        let last = clips.iter().map(|clip| clip.start + clip.clip.beats).fold(section.start_beat, f64::max);
+                        Some(json!({
+                            "track": track, "name": channel.name, "muted": channel.mute,
+                            "clip_count": clips.len(), "clip_names_sample": names,
+                            "first_active_beat": first.max(section.start_beat),
+                            "last_active_beat": last.min(section.end_beat),
+                        }))
+                    }).collect();
+                    json!({
+                        "name": section.name, "start_beat": section.start_beat, "end_beat": section.end_beat,
+                        "bars": (section.end_beat - section.start_beat) / 4.0, "tracks": tracks,
+                    })
+                }).collect();
+                let next = offset.saturating_add(page.len());
+                Ok(
+                    json!({ "sections": page, "next_offset": (next < sections.len()).then_some(next),
+                    "boundary_source": if project.locators.iter().any(|locator| locator.beat >= 0.0 && locator.beat < project.end()) {
+                        "locators and arrangement extent"
+                    } else { "unlabelled 16-bar analysis windows" },
+                    "meter": "4/4", "tempo_bpm": project.tempo, "key": project.key }),
+                )
+            }
+            Inspect::Arrangement { offset } => {
+                let offset = offset.unwrap_or(0);
+                let mut regions: Vec<_> = project
+                    .tracks
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(track, channel)| {
+                        channel
+                            .regions
+                            .iter()
+                            .enumerate()
+                            .map(move |(index, region)| (track, index, region))
+                    })
+                    .collect();
+                regions.sort_by(|a, b| a.2.start.total_cmp(&b.2.start).then(a.0.cmp(&b.0)));
+                let clips: Vec<_> = regions
+                    .iter()
+                    .skip(offset)
+                    .take(ARRANGEMENT_PAGE)
+                    .map(|&(track, index, region)| {
+                        describe_clip(
+                            ClipRef {
+                                track,
+                                location: Location::Arrangement,
+                                index,
+                            },
+                            Some(region.start),
+                            &region.clip,
+                        )
+                    })
+                    .collect();
+                let next = offset.saturating_add(clips.len());
+                Ok(json!({
+                    "clips": clips,
+                    "next_offset": (next < regions.len()).then_some(next),
+                    "clip_count": regions.len(),
+                    "end_beat": project.end(),
+                    "locators": project.locators,
+                }))
+            }
+            Inspect::Track { track, offset } => {
+                let channel = project
+                    .tracks
+                    .get(track)
+                    .ok_or("Track index does not exist")?;
+                let offset = offset.unwrap_or(0);
+                let regions: Vec<_> = channel
+                    .regions
+                    .iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(REGION_PAGE)
+                    .map(|(index, region)| {
+                        describe_clip(
+                            ClipRef {
+                                track,
+                                location: Location::Arrangement,
+                                index,
+                            },
+                            Some(region.start),
+                            &region.clip,
+                        )
+                    })
+                    .collect();
+                let slots: Vec<_> = channel
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, clip)| {
+                        clip.as_ref().map(|clip| {
+                            describe_clip(
+                                ClipRef {
+                                    track,
+                                    location: Location::Session,
+                                    index,
+                                },
+                                None,
+                                clip,
+                            )
+                        })
+                    })
+                    .collect();
+                let next = offset.saturating_add(regions.len());
+                Ok(json!({
+                    "track": track, "name": channel.name, "instrument": channel.instrument,
+                    "regions": regions, "next_region_offset": (next < channel.regions.len()).then_some(next),
+                    "session_slots": slots,
+                    "gain_automation": project.lane(track, Parameter::Gain).iter().skip(offset).take(REGION_PAGE).collect::<Vec<_>>(),
+                    "pan_automation": project.lane(track, Parameter::Pan).iter().skip(offset).take(REGION_PAGE).collect::<Vec<_>>(),
+                    "devices": device_chain(project, track),
+                }))
+            }
+            Inspect::Clip { clip, offset } => {
+                let (start, region) = clip.get(project).ok_or("Clip reference does not exist")?;
+                let mut info = describe_clip(clip, start, region);
+                let [notes, next] = note_page(region, offset.unwrap_or(0), &[]);
+                info["notes"] = notes;
+                info["next_note_offset"] = next;
+                Ok(info)
+            }
+            Inspect::Audio { clip } => {
+                let (_, clip) = clip.get(project).ok_or("Clip reference does not exist")?;
+                let Source::Audio { frames, rate } = &clip.source else {
+                    return Err("Choose an audio clip".into());
+                };
+                let first = (clip.offset * f64::from(*rate)).floor() as usize;
+                let last = ((clip.offset + clip.beats * clip.unit(project.tempo))
+                    * f64::from(*rate))
+                .ceil() as usize;
+                let frames = frames
+                    .get(first..last.min(frames.len()))
+                    .filter(|slice| !slice.is_empty())
+                    .ok_or("Audio region is empty")?;
+                let mut peak = [0.0_f32; 2];
+                let mut power = [0.0_f64; 2];
+                let envelope: Vec<_> = frames
+                    .chunks(frames.len().div_ceil(64))
+                    .map(|window| {
+                        let mut window_peak = 0.0_f32;
+                        for [left, right] in window {
+                            peak[0] = peak[0].max(left.abs());
+                            peak[1] = peak[1].max(right.abs());
+                            power[0] += f64::from(*left).powi(2);
+                            power[1] += f64::from(*right).powi(2);
+                            window_peak = window_peak.max(left.abs()).max(right.abs());
+                        }
+                        window_peak
+                    })
+                    .collect();
+                Ok(json!({
+                    "name": clip.name, "sample_rate": rate,
+                    "seconds": frames.len() as f64 / f64::from(*rate),
+                    "source_peak_linear": peak,
+                    "source_rms_linear": power.map(|sum| (sum / frames.len() as f64).sqrt()),
+                    "source_peak_envelope": envelope,
+                    "fade_in_seconds": clip.fade_left(), "fade_out_seconds": clip.fade_right(),
+                }))
+            }
+            Inspect::Devices { track } => {
+                if track != MASTER && track >= project.tracks.len() {
+                    return Err("Track index does not exist".into());
+                }
+                Ok(json!({ "devices": device_chain(project, track),
+                    "gain_automation": if track == MASTER { project.lane(track, Parameter::Gain) } else { &[] } }))
+            }
+            Inspect::Library => Ok(json!({
+                "instruments": ["drums", "bass", "chords", "keys"],
+                "samples": SAMPLES.iter().enumerate().map(|(id, (name, category, seconds))|
+                    json!({"id": id, "name": name, "category": category, "seconds": seconds})).collect::<Vec<_>>(),
+                "devices": DEVICES.iter().enumerate().map(|(id, device)| {
+                    let controls: Vec<_> = device.make(MASTER).controls.into_iter().map(|control| json!({
+                        "id": control.id, "name": control.name, "default": control.value,
+                        "default_display": device.format(control.id, control.value),
+                        "min_display": device.format(control.id, 0.0),
+                        "max_display": device.format(control.id, 1.0),
+                    })).collect();
+                    json!({"id": id, "name": device.name, "midi": device.midi, "parameters": controls})
+                }).collect::<Vec<_>>(),
+            })),
+        }
+    }
+
+    pub(super) fn measure_mix(&self, args: &str, cancel: &AtomicBool) -> Result<Value, String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Request {}
+        parse::<Request>(args)?;
+        let readings =
+            crate::engine::measure_mix(&self.project, cancel).map_err(|error| error.to_string())?;
+        serde_json::to_value(readings).map_err(|error| error.to_string())
+    }
+
+    pub(super) fn edit(&mut self, args: &str) -> Result<Value, String> {
+        let batch: Batch = parse(args)?;
+        if batch.operations.is_empty()
+            || self.changes.len() + batch.operations.len() > MAX_OPERATIONS
+        {
+            return Err(format!(
+                "Use between 1 and {MAX_OPERATIONS} total operations per message"
+            ));
+        }
+        let mut draft = self.project.clone();
+        let mut changes = Vec::new();
+        let mut results = Vec::new();
+        for (index, operation) in batch.operations.into_iter().enumerate() {
+            let (change, result) = operation.apply(&mut draft).map_err(|error| {
+                format!(
+                    "Operation {} failed. No changes from this call were kept. {error}",
+                    index + 1
+                )
+            })?;
+            changes.push(change);
+            results.push(result);
+        }
+        if !draft.validate() {
+            return Err("The edits would produce invalid project data. No changes from this call were kept.".into());
+        }
+        self.project = draft;
+        self.changes.extend(changes.iter().cloned());
+        Ok(json!({"changes": changes, "results": results}))
+    }
+}
+
+fn parse<T: serde::de::DeserializeOwned>(args: &str) -> Result<T, String> {
+    serde_json::from_str(args).map_err(|error| format!("Invalid arguments. {error}"))
+}
+
+fn note_page(clip: &Clip, offset: usize, picked: &[usize]) -> [Value; 2] {
+    let Source::Midi(notes) = &clip.source else {
+        return [Value::Null, Value::Null];
+    };
+    let from = clip.offset;
+    let end = from + clip.beats;
+    let visible = notes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.beat < end && n.beat + n.length > from);
+    let page: Vec<_> = visible
+        .skip(offset)
+        .take(NOTE_PAGE + 1)
+        .map(|(i, note)| {
+            let start = note.beat.max(from);
+            json!({
+                "beat": start - from, "length": (note.beat + note.length).min(end) - start,
+                "pitch": note.pitch, "velocity": note.velocity, "selected": picked.contains(&i),
+            })
+        })
+        .collect();
+    [
+        json!(&page[..page.len().min(NOTE_PAGE)]),
+        json!((page.len() > NOTE_PAGE).then_some(offset.saturating_add(NOTE_PAGE))),
+    ]
+}
+
+fn describe_clip(reference: ClipRef, start: Option<f64>, clip: &Clip) -> Value {
+    let source = match &clip.source {
+        Source::Midi(notes) => json!({"kind": "midi", "source_note_count": notes.len()}),
+        Source::Audio { rate, frames } => {
+            json!({"kind": "audio", "sample_rate": rate, "source_seconds": frames.len() as f64 / f64::from(*rate)})
+        }
+    };
+    json!({
+        "ref": reference.json(), "name": clip.name, "start": start, "beats": clip.beats,
+        "enabled": clip.enabled, "source": source,
+    })
+}
+
+fn device_chain(project: &Project, track: usize) -> Vec<Value> {
+    project
+        .effects
+        .iter()
+        .enumerate()
+        .filter(|(_, effect)| effect.target == track)
+        .map(|(index, effect)| {
+            json!({
+                "index": index, "name": effect.name, "enabled": effect.enabled,
+                "parameters": effect.controls.iter().map(|control| json!({
+                    "id": control.id, "name": control.name, "value": control.value,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Inspect {
+    Overview,
+    Selection,
+    Library,
+    Spatial,
+    Structure {
+        offset: Option<usize>,
+    },
+    Arrangement {
+        offset: Option<usize>,
+    },
+    Track {
+        track: usize,
+        offset: Option<usize>,
+    },
+    Clip {
+        clip: ClipRef,
+        offset: Option<usize>,
+    },
+    Audio {
+        clip: ClipRef,
+    },
+    Devices {
+        track: usize,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    operations: Vec<Operation>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Voice {
+    Drums,
+    Bass,
+    Chords,
+    Keys,
+    Audio,
+}
+
+impl Voice {
+    fn instrument(self) -> Option<Instrument> {
+        match self {
+            Self::Drums => Some(Instrument::Drums),
+            Self::Bass => Some(Instrument::Bass),
+            Self::Chords => Some(Instrument::Chords),
+            Self::Keys => Some(Instrument::Keys),
+            Self::Audio => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Placement {
+    track: usize,
+    start: Option<f64>,
+    scene: Option<usize>,
+    overwrite: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlValue {
+    id: u32,
+    value: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoopRange {
+    start: f64,
+    end: f64,
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Operation {
+    AddTrack {
+        name: String,
+        instrument: Voice,
+        gain_db: Option<f32>,
+        pan: Option<f32>,
+    },
+    MidiClip {
+        destination: Placement,
+        name: String,
+        beats: f64,
+        notes: Vec<Note>,
+    },
+    SampleClip {
+        destination: Placement,
+        sample: usize,
+        name: Option<String>,
+    },
+    SynthesizeAudio {
+        destination: Placement,
+        name: String,
+        patch: Patch,
+        beats: f64,
+        notes: Option<Vec<Note>>,
+        source_clip: Option<ClipRef>,
+        source_pitch: Option<u8>,
+    },
+    ReplaceMidiNotes {
+        clip: ClipRef,
+        notes: Vec<Note>,
+    },
+    CopyClip {
+        clip: ClipRef,
+        destination: Placement,
+    },
+    MoveClip {
+        clip: ClipRef,
+        destination: Placement,
+    },
+    RemoveClip {
+        clip: ClipRef,
+    },
+    ClipProperties {
+        clip: ClipRef,
+        name: Option<String>,
+        enabled: Option<bool>,
+    },
+    TrimClip {
+        clip: ClipRef,
+        from: f64,
+        to: f64,
+    },
+    AudioFades {
+        clip: ClipRef,
+        fade_in_seconds: Option<f64>,
+        fade_out_seconds: Option<f64>,
+    },
+    TransformMidi {
+        clip: ClipRef,
+        from: Option<f64>,
+        to: Option<f64>,
+        semitones: Option<i8>,
+        grid_beats: Option<f64>,
+        strength: Option<f64>,
+        velocity_scale: Option<f32>,
+    },
+    Mix {
+        track: usize,
+        name: Option<String>,
+        gain_db: Option<f32>,
+        pan: Option<f32>,
+        mute: Option<bool>,
+        solo: Option<bool>,
+    },
+    AddDevice {
+        track: usize,
+        device: usize,
+        controls: Option<Vec<ControlValue>>,
+    },
+    DeviceParameters {
+        index: usize,
+        controls: Option<Vec<ControlValue>>,
+        enabled: Option<bool>,
+    },
+    Automation {
+        track: usize,
+        parameter: AutomationParameter,
+        points: Vec<Breakpoint>,
+    },
+    Locator {
+        name: String,
+        beat: f64,
+    },
+    Scene {
+        name: String,
+    },
+    ProjectSettings {
+        tempo: Option<f64>,
+        key: Option<MusicalKey>,
+        clear_key: Option<bool>,
+        loop_range: Option<LoopRange>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AutomationParameter {
+    Gain,
+    Pan,
+}
+
+impl Operation {
+    fn apply(self, project: &mut Project) -> Result<(String, Value), String> {
+        let change = match self {
+            Self::AddTrack {
+                name,
+                instrument,
+                gain_db,
+                pan,
+            } => {
+                let index = project.tracks.len();
+                if index >= MASTER {
+                    return Err("Track limit reached".into());
+                }
+                let name = label(&name)?;
+                let mut track = Track::new(
+                    name.clone(),
+                    index,
+                    instrument.instrument(),
+                    project.scenes.len(),
+                );
+                if let Some(gain) = gain_db {
+                    track.gain = gain;
+                }
+                if let Some(pan) = pan {
+                    track.pan = pan;
+                }
+                project.tracks.push(track);
+                return Ok((format!("Added track {name}"), json!({"track": index})));
+            }
+            Self::MidiClip {
+                destination,
+                name,
+                beats,
+                mut notes,
+            } => {
+                validate_notes(&mut notes, beats)?;
+                let name = label(&name)?;
+                let reference = place(
+                    project,
+                    destination,
+                    Clip::new(name.clone(), beats, Source::Midi(notes)),
+                )?;
+                return Ok((format!("Created MIDI clip {name}"), reference.json()));
+            }
+            Self::SampleClip {
+                destination,
+                sample,
+                name,
+            } => {
+                let mut clip =
+                    core_library::sample(sample, project.tempo).ok_or("Unknown core sample ID")?;
+                if let Some(name) = name {
+                    clip.name = label(&name)?;
+                }
+                let name = clip.name.clone();
+                let reference = place(project, destination, clip)?;
+                return Ok((format!("Placed sample {name}"), reference.json()));
+            }
+            Self::SynthesizeAudio {
+                destination,
+                name,
+                patch,
+                beats,
+                notes,
+                source_clip,
+                source_pitch,
+            } => {
+                let mut notes = notes.unwrap_or_default();
+                validate_notes(&mut notes, beats)?;
+                let source = match (patch, source_clip, source_pitch) {
+                    (Patch::Resynth, Some(reference), Some(pitch @ 0..=127)) => Some((
+                        reference
+                            .get(project)
+                            .ok_or("Source clip does not exist")?
+                            .1,
+                        pitch,
+                    )),
+                    (Patch::Resynth, _, _) => {
+                        return Err(
+                            "Supply an audio source_clip and source_pitch (0–127) for resynthesis"
+                                .into(),
+                        );
+                    }
+                    (_, None, None) => None,
+                    _ => {
+                        return Err(
+                            "Only resynthesis accepts a source clip and source pitch".into()
+                        );
+                    }
+                };
+                let name = label(&name)?;
+                let clip =
+                    synth::render(name.clone(), patch, beats, &notes, source, project.tempo)?;
+                let reference = place(project, destination, clip)?;
+                return Ok((format!("Synthesized {name}"), reference.json()));
+            }
+            Self::ReplaceMidiNotes { clip, mut notes } => {
+                let region = clip
+                    .get_mut(project)
+                    .ok_or("Clip reference does not exist")?;
+                if !matches!(region.source, Source::Midi(_)) {
+                    return Err("Choose a MIDI clip".into());
+                }
+                validate_notes(&mut notes, region.beats)?;
+                region.offset = 0.0;
+                region.source = Source::Midi(notes);
+                format!("Edited MIDI notes in {}", region.name)
+            }
+            Self::CopyClip { clip, destination } | Self::MoveClip { clip, destination } => {
+                let move_clip = matches!(&self, Self::MoveClip { .. });
+                let source = if move_clip {
+                    take_clip(project, clip)?
+                } else {
+                    clip.get(project)
+                        .ok_or("Clip reference does not exist")?
+                        .1
+                        .clone()
+                };
+                let name = source.name.clone();
+                let reference = place(project, destination, source)?;
+                return Ok((
+                    format!("{} clip {name}", if move_clip { "Moved" } else { "Copied" }),
+                    reference.json(),
+                ));
+            }
+            Self::RemoveClip { clip } => format!("Removed clip {}", take_clip(project, clip)?.name),
+            Self::ClipProperties {
+                clip,
+                name,
+                enabled,
+            } => {
+                let region = clip
+                    .get_mut(project)
+                    .ok_or("Clip reference does not exist")?;
+                if let Some(name) = name {
+                    region.name = label(&name)?;
+                }
+                if let Some(enabled) = enabled {
+                    region.enabled = enabled;
+                }
+                format!("Updated clip {}", region.name)
+            }
+            Self::TrimClip { clip, from, to } => {
+                let tempo = project.tempo;
+                let (start, current) = clip.get(project).ok_or("Clip reference does not exist")?;
+                subrange(current.beats, from, to)?;
+                let start = start.unwrap_or(0.0);
+                let trimmed = crate::arranger::resize(
+                    &Region {
+                        start,
+                        clip: current.clone(),
+                    },
+                    start + from,
+                    start + to,
+                    tempo,
+                );
+                let channel = &mut project.tracks[clip.track];
+                let name = trimmed.clip.name.clone();
+                match clip.location {
+                    Location::Arrangement => channel.regions[clip.index] = trimmed,
+                    Location::Session => channel.slots[clip.index] = Some(trimmed.clip),
+                }
+                format!("Trimmed clip {name}")
+            }
+            Self::AudioFades {
+                clip,
+                fade_in_seconds,
+                fade_out_seconds,
+            } => {
+                use crate::arranger::{Edge, FadeControl, FadeEdit};
+                let tempo = project.tempo;
+                let clip = clip
+                    .get_mut(project)
+                    .ok_or("Clip reference does not exist")?;
+                if !matches!(clip.source, Source::Audio { .. }) {
+                    return Err("Choose an audio clip".into());
+                }
+                let seconds = clip.beats * clip.unit(tempo);
+                for (edge, length) in [
+                    (Edge::Left, fade_in_seconds),
+                    (Edge::Right, fade_out_seconds),
+                ] {
+                    if let Some(value) = length {
+                        if !(0.0..=seconds).contains(&value) {
+                            return Err("Fade must fit the audio clip".into());
+                        }
+                        FadeEdit {
+                            edge,
+                            control: FadeControl::Length,
+                            value,
+                        }
+                        .apply(clip);
+                    }
+                }
+                format!("Updated fades on {}", clip.name)
+            }
+            Self::TransformMidi {
+                clip,
+                from,
+                to,
+                semitones,
+                grid_beats,
+                strength,
+                velocity_scale,
+            } => {
+                let clip = clip
+                    .get_mut(project)
+                    .ok_or("Clip reference does not exist")?;
+                let start = from.unwrap_or(0.0);
+                let end = to.unwrap_or(clip.beats);
+                subrange(clip.beats, start, end)?;
+                let strength = strength.unwrap_or(1.0);
+                let velocity_scale = velocity_scale.unwrap_or(1.0);
+                if grid_beats.is_some_and(|step| !(1.0 / 128.0..=32.0).contains(&step))
+                    || !(0.0..=1.0).contains(&strength)
+                    || !(0.0..=4.0).contains(&velocity_scale)
+                {
+                    return Err("Invalid MIDI transform values".into());
+                }
+                let Source::Midi(notes) = &mut clip.source else {
+                    return Err("Choose a MIDI clip".into());
+                };
+                for note in notes.iter_mut() {
+                    let beat = note.beat - clip.offset;
+                    if !(start..end).contains(&beat) {
+                        continue;
+                    }
+                    let pitch = i16::from(note.pitch) + i16::from(semitones.unwrap_or(0));
+                    if !(0..=127).contains(&pitch) {
+                        return Err("Transposition exceeds the MIDI pitch range".into());
+                    }
+                    note.pitch = pitch as u8;
+                    note.velocity = (note.velocity * velocity_scale).clamp(0.0, 1.0);
+                    if let Some(step) = grid_beats {
+                        let target = (beat / step).round() * step;
+                        note.beat = clip.offset
+                            + (beat + (target - beat) * strength)
+                                .clamp(start, (end - note.length).max(start));
+                    }
+                }
+                notes.sort_by(|a, b| a.beat.total_cmp(&b.beat).then(a.pitch.cmp(&b.pitch)));
+                format!("Transformed MIDI in {}", clip.name)
+            }
+            Self::Mix {
+                track,
+                name,
+                gain_db,
+                pan,
+                mute,
+                solo,
+            } => {
+                if track == MASTER {
+                    if name.is_some() || pan.is_some() || mute.is_some() || solo.is_some() {
+                        return Err("Master supports gain only".into());
+                    }
+                    if let Some(gain) = gain_db {
+                        project.master = gain;
+                    }
+                    "Updated Master gain".into()
+                } else {
+                    let channel = project
+                        .tracks
+                        .get_mut(track)
+                        .ok_or("Track index does not exist")?;
+                    if let Some(name) = name {
+                        channel.name = label(&name)?;
+                    }
+                    if let Some(gain) = gain_db {
+                        channel.gain = gain;
+                    }
+                    if let Some(pan) = pan {
+                        channel.pan = pan;
+                    }
+                    if let Some(mute) = mute {
+                        channel.mute = mute;
+                    }
+                    if let Some(solo) = solo {
+                        channel.solo = solo;
+                    }
+                    format!("Updated channel {}", channel.name)
+                }
+            }
+            Self::AddDevice {
+                track,
+                device,
+                controls,
+            } => {
+                if project.effects.len() >= 64 || (track != MASTER && track >= project.tracks.len())
+                {
+                    return Err("Choose a track with room for another device".into());
+                }
+                let device = DEVICES.get(device).ok_or("Unknown built-in device ID")?;
+                if device.midi
+                    && project
+                        .tracks
+                        .get(track)
+                        .is_none_or(|lane| lane.instrument.is_none())
+                {
+                    return Err("Choose a MIDI track for this device".into());
+                }
+                let mut effect = device.make(track);
+                set_controls(&mut effect, controls)?;
+                let index = project.effects.len();
+                project.effects.push(effect);
+                return Ok((format!("Added {}", device.name), json!({"index": index})));
+            }
+            Self::DeviceParameters {
+                index,
+                controls,
+                enabled,
+            } => {
+                let effect = project
+                    .effects
+                    .get_mut(index)
+                    .ok_or("Device index does not exist")?;
+                set_controls(effect, controls)?;
+                if let Some(enabled) = enabled {
+                    effect.enabled = enabled;
+                }
+                format!("Updated device {}", effect.name)
+            }
+            Self::Automation {
+                track,
+                parameter,
+                points,
+            } => {
+                let parameter = match parameter {
+                    AutomationParameter::Gain => Parameter::Gain,
+                    AutomationParameter::Pan => Parameter::Pan,
+                };
+                if (track >= project.tracks.len() && track != MASTER)
+                    || track == MASTER && parameter == Parameter::Pan
+                {
+                    return Err("Invalid automation channel or parameter".into());
+                }
+                let (min, max) = parameter.bounds();
+                let lane = project.lane_mut(track, parameter);
+                for point in points {
+                    if !(0.0..=MAX_BEAT).contains(&point.beat)
+                        || !(min..=max).contains(&point.value)
+                    {
+                        return Err("Automation point is outside its supported range".into());
+                    }
+                    match lane.binary_search_by(|old| old.beat.total_cmp(&point.beat)) {
+                        Ok(i) => lane[i] = point,
+                        Err(i) => lane.insert(i, point),
+                    }
+                }
+                format!("Edited {parameter:?} automation")
+            }
+            Self::Locator { name, beat } => {
+                let name = label(&name)?;
+                if !(0.0..=MAX_BEAT).contains(&beat) {
+                    return Err("Locator beat is out of range".into());
+                }
+                if let Some(locator) = project
+                    .locators
+                    .iter_mut()
+                    .find(|loc| (loc.beat - beat).abs() < MIN_BEATS)
+                {
+                    locator.name.clone_from(&name);
+                } else {
+                    project.locators.push(Locator {
+                        beat,
+                        name: name.clone(),
+                    });
+                    project.locators.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+                }
+                format!("Set locator {name}")
+            }
+            Self::Scene { name } => {
+                if project.scenes.len() >= MAX_SCENES {
+                    return Err("Scene limit reached".into());
+                }
+                let name = label(&name)?;
+                let index = project.scenes.len();
+                project.scenes.push(name.clone());
+                for track in &mut project.tracks {
+                    track.slots.push(None);
+                }
+                return Ok((format!("Added scene {name}"), json!({"scene": index})));
+            }
+            Self::ProjectSettings {
+                tempo,
+                key,
+                clear_key,
+                loop_range,
+            } => {
+                if let Some(tempo) = tempo {
+                    if !(40.0..=240.0).contains(&tempo) {
+                        return Err("Tempo must be between 40 and 240 BPM".into());
+                    }
+                    project.set_tempo(tempo);
+                }
+                if clear_key == Some(true) {
+                    project.key = None;
+                }
+                if let Some(key) = key {
+                    project.key = Some(key);
+                }
+                if let Some(range) = loop_range {
+                    project.loop_on = range.enabled;
+                    project.loop_start = range.start;
+                    project.loop_end = range.end;
+                }
+                "Updated project settings".into()
+            }
+        };
+        Ok((change, Value::Null))
+    }
+}
+
+fn set_controls(
+    effect: &mut crate::effects::Effect,
+    values: Option<Vec<ControlValue>>,
+) -> Result<(), String> {
+    for entry in values.into_iter().flatten() {
+        if !(0.0..=1.0).contains(&entry.value) {
+            return Err("Device values must be normalized from 0 to 1".into());
+        }
+        let control = effect
+            .controls
+            .iter_mut()
+            .find(|control| control.id == entry.id)
+            .ok_or("Unknown control ID")?;
+        control.value = if control.steps > 0 {
+            let steps = f64::from(control.steps);
+            (entry.value * steps).round() / steps
+        } else {
+            entry.value
+        };
+    }
+    Ok(())
+}
+
+fn label(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Err("Use a single-line name between 1 and 120 characters".into());
+    }
+    Ok(name.into())
+}
+
+fn subrange(beats: f64, from: f64, to: f64) -> Result<(), String> {
+    if (0.0..=beats).contains(&from) && (from + MIN_BEATS..=beats).contains(&to) {
+        Ok(())
+    } else {
+        Err("The requested range must fit inside the clip and have a positive duration".into())
+    }
+}
+
+fn validate_notes(notes: &mut [Note], beats: f64) -> Result<(), String> {
+    if !(MIN_BEATS..=MAX_BEAT).contains(&beats) || notes.len() > 4096 {
+        return Err("MIDI clip length or note count is out of range".into());
+    }
+    if notes.iter().any(|note| {
+        !(0.0..beats).contains(&note.beat)
+            || !(MIN_BEATS..=beats).contains(&note.length)
+            || note.beat + note.length > beats + 1e-9
+            || note.pitch > 127
+            || !(0.0..=1.0).contains(&note.velocity)
+    }) {
+        return Err(
+            "Every note must fit the clip and use MIDI pitches 0–127 and velocities 0–1".into(),
+        );
+    }
+    notes.sort_by(|a, b| a.beat.total_cmp(&b.beat).then(a.pitch.cmp(&b.pitch)));
+    Ok(())
+}
+
+fn take_clip(project: &mut Project, reference: ClipRef) -> Result<Clip, String> {
+    let track = project
+        .tracks
+        .get_mut(reference.track)
+        .ok_or("Track index does not exist")?;
+    match reference.location {
+        Location::Arrangement if reference.index < track.regions.len() => {
+            Ok(track.regions.remove(reference.index).clip)
+        }
+        Location::Session => track
+            .slots
+            .get_mut(reference.index)
+            .and_then(Option::take)
+            .ok_or_else(|| "Session slot is empty or unavailable".into()),
+        _ => Err("Arrangement clip does not exist".into()),
+    }
+}
+
+fn place(project: &mut Project, destination: Placement, clip: Clip) -> Result<ClipRef, String> {
+    let track = project
+        .tracks
+        .get_mut(destination.track)
+        .ok_or("Track index does not exist")?;
+    if track.instrument.is_some() != matches!(clip.source, Source::Midi(_)) {
+        return Err("Choose a destination with the same audio or MIDI type as the clip".into());
+    }
+    let overwrite = destination.overwrite == Some(true);
+    let (location, index) = match (destination.start, destination.scene) {
+        (Some(start), None) => {
+            let end = start + clip.beats;
+            if !(0.0..=MAX_BEAT - clip.beats).contains(&start) {
+                return Err("Clip position or duration is outside the Arrangement".into());
+            }
+            if !overwrite
+                && track
+                    .regions
+                    .iter()
+                    .any(|region| crate::arranger::overlap(region, start, end))
+            {
+                return Err("Destination overlaps an existing clip. Use another position or an explicitly requested overwrite.".into());
+            }
+            let index = crate::arranger::overwrite(track, Region { start, clip }, project.tempo);
+            (Location::Arrangement, index)
+        }
+        (None, Some(scene)) => {
+            let slot = track
+                .slots
+                .get_mut(scene)
+                .ok_or("Scene index does not exist")?;
+            if slot.is_some() && !overwrite {
+                return Err("Destination Session slot already has a clip".into());
+            }
+            *slot = Some(clip);
+            (Location::Session, scene)
+        }
+        _ => {
+            return Err(
+                "Specify exactly one of start (Arrangement beats) or scene (Session scene index)"
+                    .into(),
+            );
+        }
+    };
+    Ok(ClipRef {
+        track: destination.track,
+        location,
+        index,
+    })
+}
+
+pub(super) fn tools() -> Value {
+    let integer = json!({"type": "integer", "minimum": 0});
+    let number = json!({"type": "number"});
+    let string = json!({"type": "string"});
+    let boolean = json!({"type": "boolean"});
+    let reference = object(
+        &["track", "location", "index"],
+        json!({
+            "track": integer, "location": {"enum": ["arrangement", "session"]}, "index": integer
+        }),
+    );
+    let destination = object(
+        &["track"],
+        json!({
+            "track": integer, "start": number, "scene": integer, "overwrite": boolean
+        }),
+    );
+    let notes = array(object(
+        &["beat", "length", "pitch", "velocity"],
+        json!({
+            "beat": number, "length": number, "pitch": integer, "velocity": number
+        }),
+    ));
+    let controls = array(object(
+        &["id", "value"],
+        json!({"id": integer, "value": number}),
+    ));
+    let points = array(object(
+        &["beat", "value"],
+        json!({"beat": number, "value": number}),
+    ));
+    let key = object(
+        &["root", "scale"],
+        json!({
+            "root": integer, "scale": {
+                "enum": ["major", "minor", "dorian", "phrygian", "mixolydian", "harmonic_minor", "major_pentatonic", "minor_pentatonic", "chromatic"]
+            }
+        }),
+    );
+    let loop_range = object(
+        &["start", "end", "enabled"],
+        json!({
+            "start": number, "end": number, "enabled": boolean
+        }),
+    );
+    let operation = |name: &str, required: &[&str], mut fields: Value| {
+        fields["op"] = json!({"type": "string", "enum": [name]});
+        let mut required = required.to_vec();
+        required.push("op");
+        object(&required, fields)
+    };
+    let operations = [
+        operation(
+            "add_track",
+            &["name", "instrument"],
+            json!({"name": string, "instrument": {"enum": ["drums", "bass", "chords", "keys", "audio"]}, "gain_db": number, "pan": number}),
+        ),
+        operation(
+            "midi_clip",
+            &["destination", "name", "beats", "notes"],
+            json!({"destination": destination, "name": string, "beats": number, "notes": notes}),
+        ),
+        operation(
+            "sample_clip",
+            &["destination", "sample"],
+            json!({"destination": destination, "sample": integer, "name": string}),
+        ),
+        operation(
+            "synthesize_audio",
+            &["destination", "name", "patch", "beats"],
+            json!({"destination": destination, "name": string, "beats": number, "notes": notes,
+                "patch": {"enum": ["riser", "bass", "lead", "pad", "resynth"]},
+                "source_clip": reference, "source_pitch": {"type": "integer", "minimum": 0, "maximum": 127}}),
+        ),
+        operation(
+            "replace_midi_notes",
+            &["clip", "notes"],
+            json!({"clip": reference, "notes": notes}),
+        ),
+        operation(
+            "copy_clip",
+            &["clip", "destination"],
+            json!({"clip": reference, "destination": destination}),
+        ),
+        operation(
+            "move_clip",
+            &["clip", "destination"],
+            json!({"clip": reference, "destination": destination}),
+        ),
+        operation("remove_clip", &["clip"], json!({"clip": reference})),
+        operation(
+            "clip_properties",
+            &["clip"],
+            json!({"clip": reference, "name": string, "enabled": boolean}),
+        ),
+        operation(
+            "trim_clip",
+            &["clip", "from", "to"],
+            json!({"clip": reference, "from": number, "to": number}),
+        ),
+        operation(
+            "audio_fades",
+            &["clip"],
+            json!({"clip": reference, "fade_in_seconds": number, "fade_out_seconds": number}),
+        ),
+        operation(
+            "transform_midi",
+            &["clip"],
+            json!({"clip": reference, "from": number, "to": number, "semitones": {"type": "integer"}, "grid_beats": number, "strength": number, "velocity_scale": number}),
+        ),
+        operation(
+            "mix",
+            &["track"],
+            json!({"track": integer, "name": string, "gain_db": number, "pan": number, "mute": boolean, "solo": boolean}),
+        ),
+        operation(
+            "add_device",
+            &["track", "device"],
+            json!({"track": integer, "device": integer, "controls": controls}),
+        ),
+        operation(
+            "device_parameters",
+            &["index"],
+            json!({"index": integer, "controls": controls, "enabled": boolean}),
+        ),
+        operation(
+            "automation",
+            &["track", "parameter", "points"],
+            json!({"track": integer, "parameter": {"enum": ["gain", "pan"]}, "points": points}),
+        ),
+        operation(
+            "locator",
+            &["name", "beat"],
+            json!({"name": string, "beat": number}),
+        ),
+        operation("scene", &["name"], json!({"name": string})),
+        operation(
+            "project_settings",
+            &[],
+            json!({"tempo": number, "key": key, "clear_key": boolean, "loop_range": loop_range}),
+        ),
+    ];
+    json!([
+        { "type": "function", "name": "inspect_project", "strict": false,
+          "description": "Read the working project. Use arrangement for chronological clips, structure for locator-bounded sections and track activity, spatial for supported render formats, track for a channel, clip for notes, and offset to page. Indexes are zero based.",
+          "parameters": object(&["kind"], json!({"kind": {"enum": ["overview", "selection", "arrangement", "structure", "spatial", "track", "clip", "audio", "devices", "library"]}, "track": integer, "clip": reference, "offset": integer})) },
+        { "type": "function", "name": "edit_project", "strict": false,
+          "description": "Perform ordered DAW operations atomically in the turn's working copy. Read the output before giving the user a completion report. Each successful call sees earlier changes.",
+          "parameters": object(&["operations"], json!({"operations": array(json!({"anyOf": operations}))})) },
+        { "type": "function", "name": "measure_mix", "strict": false,
+          "description": "Render the working arrangement and measure LUFS, loudness range, true peak, clipping, RMS, dynamics reduction and stereo compatibility. Reports correlation, side-energy fraction, channel balance and mono fold-down for master, sections and tracks, with a 120 Hz low-band analysis on master and sections. Read-only. Channel pairs are [left, right]; null means unavailable.",
+          "parameters": object(&[], json!({})) },
+    ])
+}
+
+fn object(required: &[&str], fields: Value) -> Value {
+    json!({"type": "object", "properties": fields, "required": required, "additionalProperties": false})
+}
+
+fn array(items: Value) -> Value {
+    json!({"type": "array", "items": items})
+}

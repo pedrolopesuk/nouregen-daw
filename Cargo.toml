@@ -1,0 +1,32 @@
+[package]
+name = "tandem-daw"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "tandem"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.33", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+cpal = "0.16"
+rtrb = "0.3"
+hound = "3.5"
+rfd = "0.15"
+serde = { version = "1", features = ["derive", "rc"] }
+bincode = "1.3"
+tempfile = "3"
+vst3-host = { version = "0.11.2", default-features = false }
+midly = { version = "0.5.3", default-features = false, features = ["std"] }
+serde_json = "1.0.154"
+ureq = "3.5.2"
+base64 = "0.23.1"
+ring = "0.17.14"
+url = "2.5.9"
+ebur128 = "0.1.11"
+egui_commonmark = { version = "0.22", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
