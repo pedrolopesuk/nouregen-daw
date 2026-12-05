@@ -6,6 +6,8 @@ pub const MAX_TRACKS: usize = 24;
 pub const MAX_SCENES: usize = 16;
 pub const MAX_BEAT: f64 = 4096.0;
 pub const MIN_BEATS: f64 = 0.00001;
+// A finite value keeps silence serializable in both project files and assistant tool data.
+pub const SILENT_GAIN_DB: f32 = -61.0;
 pub const COLORS: [[u8; 3]; 8] = [
     [232, 153, 108],
     [125, 168, 243],
@@ -107,15 +109,21 @@ pub enum Instrument {
     Keys,
     AcousticDrums,
     AnalogDrums,
+    AnalogPulse,
+    FmPluck,
+    DubOrgan,
 }
 impl Instrument {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 9] = [
         Self::Drums,
         Self::Bass,
         Self::Chords,
         Self::Keys,
         Self::AcousticDrums,
         Self::AnalogDrums,
+        Self::AnalogPulse,
+        Self::FmPluck,
+        Self::DubOrgan,
     ];
 
     pub fn is_drums(self) -> bool {
@@ -145,6 +153,22 @@ pub struct Clip {
     pub fade_in_elapsed: f64,
     pub fade_out_elapsed: f64,
     pub fade_shape: [f64; 2],
+    pub audio: AudioClipSettings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioClipSettings {
+    pub gain: f32,
+    pub speed: f64,
+}
+
+impl Default for AudioClipSettings {
+    fn default() -> Self {
+        Self {
+            gain: 1.0,
+            speed: 1.0,
+        }
+    }
 }
 
 impl Clip {
@@ -160,6 +184,7 @@ impl Clip {
             fade_in_elapsed: 0.0,
             fade_out_elapsed: 0.0,
             fade_shape: [0.0; 2],
+            audio: AudioClipSettings::default(),
         }
     }
 
@@ -204,9 +229,17 @@ impl Clip {
         match &self.source {
             Source::Midi(_) => MAX_BEAT - self.offset,
             Source::Audio { frames, rate } => {
-                ((frames.len() as f64 / f64::from(*rate) - self.offset) / self.unit(tempo))
+                ((frames.len() as f64 / f64::from(*rate) - self.offset) / self.source_unit(tempo))
                     .max(self.beats)
             }
+        }
+    }
+
+    pub fn source_unit(&self, tempo: f64) -> f64 {
+        if matches!(self.source, Source::Audio { .. }) {
+            self.unit(tempo) * self.audio.speed
+        } else {
+            self.unit(tempo)
         }
     }
 
@@ -215,8 +248,8 @@ impl Clip {
             return None;
         };
         let from = (self.offset * f64::from(*rate)).floor() as usize;
-        let until =
-            ((self.offset + self.beats * self.unit(tempo)) * f64::from(*rate)).ceil() as usize;
+        let until = ((self.offset + self.beats * self.source_unit(tempo)) * f64::from(*rate)).ceil()
+            as usize;
         Some(&frames[from.min(frames.len())..until.min(frames.len())])
     }
 }
@@ -231,6 +264,53 @@ pub struct Locator {
 pub struct Region<C = Clip> {
     pub start: f64,
     pub clip: C,
+}
+
+#[derive(Clone)]
+pub struct ReferenceAudio {
+    pub name: String,
+    pub start: f64,
+    pub frames: Arc<Vec<[f32; 2]>>,
+    pub rate: u32,
+    pub offset: usize,
+    pub length: usize,
+}
+
+impl ReferenceAudio {
+    pub fn end(&self, tempo: f64) -> f64 {
+        self.start + self.length as f64 / f64::from(self.rate) * tempo / 60.0
+    }
+
+    pub fn frame_at_beat(&self, beat: f64, tempo: f64) -> usize {
+        ((beat - self.start) * 60.0 / tempo * f64::from(self.rate))
+            .round()
+            .max(0.0) as usize
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReferenceChannel {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+#[derive(Clone, Default)]
+pub struct ReferenceLane {
+    pub clips: Vec<ReferenceAudio>,
+    pub gain: f32,
+    pub channel: ReferenceChannel,
+    pub mono: bool,
+}
+
+impl ReferenceLane {
+    pub fn end(&self, tempo: f64) -> f64 {
+        self.clips
+            .iter()
+            .map(|clip| clip.end(tempo))
+            .fold(0.0, f64::max)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -284,7 +364,7 @@ impl Parameter {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Breakpoint {
     pub beat: f64,
     pub value: f32,
@@ -349,6 +429,18 @@ pub struct Project<
     pub inputs: I,
     #[serde(skip)]
     pub key: Option<MusicalKey>,
+    #[serde(skip)]
+    pub reference: ReferenceLane,
+    #[serde(skip)]
+    pub(crate) bounces: Vec<BounceOrigin>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct BounceOrigin {
+    pub rendered: usize,
+    pub source: usize,
+    pub source_muted_before: Option<bool>,
+    pub source_solo_before: Option<bool>,
 }
 
 impl Project {
@@ -368,6 +460,8 @@ impl Project {
             effects: Vec::new(),
             inputs: Vec::new(),
             key: None,
+            reference: ReferenceLane::default(),
+            bounces: Vec::new(),
         }
     }
 
@@ -422,7 +516,7 @@ impl Project {
 
     pub fn validate(&self) -> bool {
         let range = |x: f64, a, b| x.is_finite() && (a..=b).contains(&x);
-        let gain = |x: f32| (-60.0..=6.0).contains(&x);
+        let gain = |x: f32| x == SILENT_GAIN_DB || (-60.0..=6.0).contains(&x);
         let clip_valid = |clip: &Clip, midi: bool| {
             range(clip.beats, MIN_BEATS, MAX_BEAT)
                 && range(clip.offset, 0.0, MAX_BEAT * 1.5)
@@ -448,6 +542,8 @@ impl Project {
                     }
                     Source::Audio { frames, rate } => {
                         !midi
+                            && (0.001..=10.0).contains(&clip.audio.gain)
+                            && (0.24..=4.24).contains(&clip.audio.speed)
                             && (1..=768000).contains(rate)
                             && !frames.is_empty()
                             && clip.offset < frames.len() as f64 / f64::from(*rate)
@@ -456,6 +552,23 @@ impl Project {
                 }
         };
         self.key.is_none_or(|key| key.root < 12)
+            && gain(self.reference.gain)
+            && self.reference.clips.len() <= 256
+            && self.reference.clips.iter().all(|reference| {
+                range(reference.start, 0.0, MAX_BEAT - MIN_BEATS)
+                    && (1..=768000).contains(&reference.rate)
+                    && (1..=32_000_000).contains(&reference.frames.len())
+                    && reference.length > 0
+                    && reference
+                        .offset
+                        .checked_add(reference.length)
+                        .is_some_and(|end| end <= reference.frames.len())
+                    && reference
+                        .frames
+                        .iter()
+                        .flatten()
+                        .all(|sample| sample.is_finite())
+            })
             && range(self.tempo, 40.0, 240.0)
             && range(self.loop_start, 0.0, MAX_BEAT - MIN_BEATS)
             && range(self.loop_end, self.loop_start + MIN_BEATS, MAX_BEAT)
@@ -464,11 +577,52 @@ impl Project {
             && gain(self.master)
             && (1..=MAX_SCENES).contains(&self.scenes.len())
             && self.tracks.len() <= MAX_TRACKS
+            && self.bounces.len() <= self.tracks.len()
+            && self.bounces.iter().enumerate().all(|(i, origin)| {
+                origin.source < self.tracks.len()
+                    && origin.rendered < self.tracks.len()
+                    && origin.source != origin.rendered
+                    && !self.bounces[..i]
+                        .iter()
+                        .any(|earlier| earlier.rendered == origin.rendered)
+            })
             && self.inputs.len() <= self.tracks.len()
-            && self.effects.len() <= 64
-            && self.effects.iter().all(|effect| {
+            && self
+                .effects
+                .iter()
+                .filter(|effect| !crate::channel_strip::is_utility(effect))
+                .count()
+                <= 64
+            && self.effects.iter().enumerate().all(|(index, effect)| {
                 (effect.target < self.tracks.len() || effect.target == MAX_TRACKS)
+                    && (!crate::channel_strip::is_utility(effect)
+                        || (effect.target < self.tracks.len()
+                            && !self.effects[..index].iter().any(|old| {
+                                crate::channel_strip::is_utility(old) && old.target == effect.target
+                            })))
+                    && (effect.target == MAX_TRACKS
+                        || !crate::core_library::identify(effect)
+                            .is_some_and(|device| crate::matrix::kind(device.id).is_some()))
                     && effect.controls.len() <= 512
+                    && (effect.automation.is_empty()
+                        || crate::core_library::identify(effect).is_some_and(|device| !device.midi))
+                    && effect.automation.len() <= effect.controls.len()
+                    && effect.automation.iter().enumerate().all(|(index, lane)| {
+                        effect.controls.iter().any(|control| control.id == lane.id)
+                            && effect.automation[..index]
+                                .iter()
+                                .all(|other| other.id != lane.id)
+                            && !lane.points.is_empty()
+                            && lane.points.len() <= 4096
+                            && lane.points.iter().all(|point| {
+                                range(point.beat, 0.0, MAX_BEAT)
+                                    && (0.0..=1.0).contains(&point.value)
+                            })
+                            && lane
+                                .points
+                                .windows(2)
+                                .all(|pair| pair[0].beat < pair[1].beat)
+                    })
                     && (effect.xy[0].is_none() || effect.xy[0] != effect.xy[1])
                     && effect
                         .xy
@@ -674,7 +828,10 @@ pub(crate) fn demo_midi(name: &str, instrument: Instrument, variant: usize) -> C
                     );
                 }
             }
-            Instrument::Keys => {
+            Instrument::Keys
+            | Instrument::AnalogPulse
+            | Instrument::FmPluck
+            | Instrument::DubOrgan => {
                 for (b, delta) in [(0.5, 19), (1.25, 24), (2.25, 22), (3.0, 15), (3.75, 12)] {
                     add(base + b, 0.24, root + 24 + delta, 0.65);
                 }
@@ -685,7 +842,12 @@ pub(crate) fn demo_midi(name: &str, instrument: Instrument, variant: usize) -> C
 }
 
 pub type AnyError = Box<dyn std::error::Error + Send + Sync>;
-const MAGIC: &[u8] = b"TANDEM\x07\n";
+const MAGIC: &[u8] = b"TANDEM\x0B\n";
+const BOUNCE_MAGIC: &[u8] = b"TANDEM\x0C\n";
+const V10_MAGIC: &[u8] = b"TANDEM\x0A\n";
+const V9_MAGIC: &[u8] = b"TANDEM\x09\n";
+const V8_MAGIC: &[u8] = b"TANDEM\x08\n";
+const V7_MAGIC: &[u8] = b"TANDEM\x07\n";
 const V6_MAGIC: &[u8] = b"TANDEM\x06\n";
 const V5_MAGIC: &[u8] = b"TANDEM\x05\n";
 const V4_MAGIC: &[u8] = b"TANDEM\x04\n";
@@ -730,6 +892,8 @@ impl<C, L, A, F, I> Project<C, L, A, F, I> {
             effects,
             inputs,
             key: self.key,
+            reference: self.reference,
+            bounces: self.bounces,
             tracks: self
                 .tracks
                 .into_iter()
@@ -783,7 +947,14 @@ struct ProjectFile<F = Vec<Effect>, I = Vec<InputRoute>, C = [f64; 6]> {
 }
 
 impl ProjectFile {
+    #[cfg(test)]
     fn encode(project: &Project) -> Self {
+        Self::encode_settings(project, |fade, _| fade)
+    }
+}
+
+impl<C> ProjectFile<Vec<Effect>, Vec<InputRoute>, C> {
+    fn encode_settings(project: &Project, pack: impl Fn([f64; 6], AudioClipSettings) -> C) -> Self {
         let mut audio = Vec::new();
         let mut index = std::collections::HashMap::new();
         let project = project.clone().map_clips(
@@ -808,14 +979,17 @@ impl ProjectFile {
                     offset: clip.offset,
                     enabled: clip.enabled,
                     source,
-                    fade: [
-                        clip.fade_in,
-                        clip.fade_out,
-                        clip.fade_in_elapsed,
-                        clip.fade_out_elapsed,
-                        clip.fade_shape[0],
-                        clip.fade_shape[1],
-                    ],
+                    fade: pack(
+                        [
+                            clip.fade_in,
+                            clip.fade_out,
+                            clip.fade_in_elapsed,
+                            clip.fade_out_elapsed,
+                            clip.fade_shape[0],
+                            clip.fade_shape[1],
+                        ],
+                        clip.audio,
+                    ),
                 }
             },
         );
@@ -829,6 +1003,17 @@ impl<F, I, C> ProjectFile<F, I, C> {
         effects: Vec<Effect>,
         inputs: Vec<InputRoute>,
         unpack: impl Fn(C) -> [f64; 6],
+    ) -> Result<Project, AnyError> {
+        self.decode_settings(effects, inputs, |stored| {
+            (unpack(stored), AudioClipSettings::default())
+        })
+    }
+
+    fn decode_settings(
+        self,
+        effects: Vec<Effect>,
+        inputs: Vec<InputRoute>,
+        unpack: impl Fn(C) -> ([f64; 6], AudioClipSettings),
     ) -> Result<Project, AnyError> {
         let mut invalid = false;
         let locators = self.project.locators.clone();
@@ -846,14 +1031,17 @@ impl<F, I, C> ProjectFile<F, I, C> {
                         rate,
                     },
                 };
-                let [
-                    fade_in,
-                    fade_out,
-                    fade_in_elapsed,
-                    fade_out_elapsed,
-                    left,
-                    right,
-                ] = unpack(clip.fade);
+                let (
+                    [
+                        fade_in,
+                        fade_out,
+                        fade_in_elapsed,
+                        fade_out_elapsed,
+                        left,
+                        right,
+                    ],
+                    audio,
+                ) = unpack(clip.fade);
                 Clip {
                     name: clip.name,
                     beats: clip.beats,
@@ -865,6 +1053,7 @@ impl<F, I, C> ProjectFile<F, I, C> {
                     fade_in_elapsed,
                     fade_out_elapsed,
                     fade_shape: [left, right],
+                    audio,
                 }
             });
         if invalid {
@@ -876,22 +1065,141 @@ impl<F, I, C> ProjectFile<F, I, C> {
 }
 const PROJECT_LIMIT: u64 = 512 * 1024 * 1024;
 
+#[derive(Deserialize)]
+struct LegacyReferenceAudio {
+    name: String,
+    start: f64,
+    frames: Arc<Vec<[f32; 2]>>,
+    rate: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredReferenceLane {
+    clips: Vec<(String, f64, u32, usize, usize, usize)>,
+    audio: Vec<Arc<Vec<[f32; 2]>>>,
+    gain: f32,
+    channel: ReferenceChannel,
+    mono: bool,
+}
+
+impl StoredReferenceLane {
+    fn encode(lane: &ReferenceLane) -> Self {
+        let mut audio = Vec::new();
+        let mut indices = std::collections::HashMap::new();
+        let clips = lane
+            .clips
+            .iter()
+            .map(|clip| {
+                let asset = *indices.entry(Arc::as_ptr(&clip.frames)).or_insert_with(|| {
+                    audio.push(clip.frames.clone());
+                    audio.len() - 1
+                });
+                (
+                    clip.name.clone(),
+                    clip.start,
+                    clip.rate,
+                    clip.offset,
+                    clip.length,
+                    asset,
+                )
+            })
+            .collect();
+        Self {
+            clips,
+            audio,
+            gain: lane.gain,
+            channel: lane.channel,
+            mono: lane.mono,
+        }
+    }
+
+    fn decode(self) -> Result<ReferenceLane, AnyError> {
+        let clips = self
+            .clips
+            .into_iter()
+            .map(|(name, start, rate, offset, length, asset)| {
+                let frames = self
+                    .audio
+                    .get(asset)
+                    .cloned()
+                    .ok_or("Missing reference audio asset")?;
+                Ok::<_, AnyError>(ReferenceAudio {
+                    name,
+                    start,
+                    frames,
+                    rate,
+                    offset,
+                    length,
+                })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(ReferenceLane {
+            clips,
+            gain: self.gain,
+            channel: self.channel,
+            mono: self.mono,
+        })
+    }
+}
+
 use bincode::Options;
 use std::io::{BufReader, BufWriter, Read, Write};
 
 pub fn save(project: &Project, path: &Path) -> Result<(), AnyError> {
-    let project = ProjectFile::encode(project);
+    let device_automation: Vec<_> = project
+        .effects
+        .iter()
+        .map(|effect| &effect.automation)
+        .collect();
+    let project = ProjectFile::encode_settings(project, |fade, audio| (fade, audio));
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     {
         let mut writer = BufWriter::new(temp.as_file_mut());
-        writer.write_all(MAGIC)?;
+        let lane = &project.project.reference;
+        let reference = (!lane.clips.is_empty()
+            || lane.gain != 0.0
+            || lane.mono
+            || lane.channel != ReferenceChannel::Center)
+            .then(|| StoredReferenceLane::encode(lane));
+        let bounces = &project.project.bounces;
+        let reference = if bounces.is_empty() {
+            reference
+        } else {
+            Some(StoredReferenceLane::encode(lane))
+        };
+        writer.write_all(if !bounces.is_empty() {
+            BOUNCE_MAGIC
+        } else if reference.is_some() {
+            MAGIC
+        } else {
+            V9_MAGIC
+        })?;
         let options = bincode::DefaultOptions::new().with_limit(PROJECT_LIMIT);
-        if options.serialized_size(&project)? + options.serialized_size(&project.project.key)?
+        if options.serialized_size(&project)?
+            + options.serialized_size(&project.project.key)?
+            + options.serialized_size(&device_automation)?
+            + if bounces.is_empty() {
+                0
+            } else {
+                options.serialized_size(bounces)?
+            }
+            + reference
+                .as_ref()
+                .map(|reference| options.serialized_size(reference))
+                .transpose()?
+                .unwrap_or(0)
             > PROJECT_LIMIT
         {
             return Err("Project exceeds 512 MiB".into());
         }
         options.serialize_into(&mut writer, &project.project.key)?;
+        options.serialize_into(&mut writer, &device_automation)?;
+        if let Some(reference) = &reference {
+            options.serialize_into(&mut writer, reference)?;
+        }
+        if !bounces.is_empty() {
+            options.serialize_into(&mut writer, bounces)?;
+        }
         options.serialize_into(&mut writer, &project)?;
         writer.flush()?;
     }
@@ -913,18 +1221,69 @@ pub fn open(path: &Path) -> Result<Project, AnyError> {
         let [a, b, c, d] = values;
         [a, b, c, d, 0.0, 0.0]
     };
-    let project: Project = match header.as_slice() {
-        format @ (MAGIC | V6_MAGIC) => {
-            let key = if format == MAGIC {
+    let mut project: Project = match header.as_slice() {
+        format @ (BOUNCE_MAGIC | MAGIC | V10_MAGIC | V9_MAGIC | V8_MAGIC | V7_MAGIC | V6_MAGIC) => {
+            let key = if format != V6_MAGIC {
                 codec.deserialize_from(&mut reader)?
             } else {
                 None
             };
-            let file = codec.deserialize_from::<_, ProjectFile>(&mut reader)?;
-            let effects = file.project.effects.clone();
-            let file_inputs = file.project.inputs.clone();
-            let mut project = file.decode(effects, file_inputs, |fade| fade)?;
+            let device_automation: Option<Vec<Vec<crate::effects::ControlAutomation>>> = if matches!(
+                format,
+                BOUNCE_MAGIC | MAGIC | V10_MAGIC | V9_MAGIC | V8_MAGIC
+            ) {
+                Some(codec.deserialize_from(&mut reader)?)
+            } else {
+                None
+            };
+            let reference = if matches!(format, BOUNCE_MAGIC | MAGIC) {
+                codec
+                    .deserialize_from::<_, StoredReferenceLane>(&mut reader)?
+                    .decode()?
+            } else if format == V10_MAGIC {
+                let old: LegacyReferenceAudio = codec.deserialize_from(&mut reader)?;
+                ReferenceLane {
+                    clips: vec![ReferenceAudio {
+                        name: old.name,
+                        start: old.start,
+                        length: old.frames.len(),
+                        frames: old.frames,
+                        rate: old.rate,
+                        offset: 0,
+                    }],
+                    ..ReferenceLane::default()
+                }
+            } else {
+                ReferenceLane::default()
+            };
+            let bounces = if format == BOUNCE_MAGIC {
+                codec.deserialize_from(&mut reader)?
+            } else {
+                Vec::new()
+            };
+            let mut project = if matches!(format, BOUNCE_MAGIC | MAGIC | V10_MAGIC | V9_MAGIC) {
+                let file: ProjectFile<Vec<Effect>, Vec<InputRoute>, ([f64; 6], AudioClipSettings)> =
+                    codec.deserialize_from(&mut reader)?;
+                let effects = file.project.effects.clone();
+                let inputs = file.project.inputs.clone();
+                file.decode_settings(effects, inputs, |settings| settings)?
+            } else {
+                let file = codec.deserialize_from::<_, ProjectFile>(&mut reader)?;
+                let effects = file.project.effects.clone();
+                let inputs = file.project.inputs.clone();
+                file.decode(effects, inputs, |fade| fade)?
+            };
             project.key = key;
+            project.reference = reference;
+            project.bounces = bounces;
+            if let Some(lanes) = device_automation {
+                if lanes.len() != project.effects.len() {
+                    return Err("Invalid device automation data".into());
+                }
+                for (effect, automation) in project.effects.iter_mut().zip(lanes) {
+                    effect.automation = automation;
+                }
+            }
             project
         }
         V5_MAGIC => {
@@ -974,10 +1333,14 @@ pub fn open(path: &Path) -> Result<Project, AnyError> {
             let old: Project<LegacyClip, (), (), (), ()> = codec.deserialize_from(&mut reader)?;
             old.map_clips(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Clip::from)
         }
-        _ => return Err("Unrecognized Tandem project version".into()),
+        _ => return Err("Unrecognized Nouregen project version".into()),
     };
     if !project.validate() {
         return Err("Invalid project data".into());
+    }
+    for effect in &mut project.effects {
+        crate::core_library::restore_saturation_curve(effect);
+        crate::core_library::eq12::upgrade(effect);
     }
     Ok(project)
 }
@@ -1043,6 +1406,73 @@ pub fn wav(path: &Path, tempo: f64) -> Result<Clip, AnyError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_playback_and_device_automation_round_trip_with_older_project_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("automation.tandem");
+        let mut project = Project::demo();
+        let mut effect = crate::core_library::DEVICES[1].make(0);
+        effect.automation.push(crate::effects::ControlAutomation {
+            id: 2,
+            points: vec![
+                Breakpoint {
+                    beat: 0.0,
+                    value: 0.2,
+                },
+                Breakpoint {
+                    beat: 8.0,
+                    value: 0.8,
+                },
+            ],
+        });
+        project.effects = vec![effect];
+        let audio = AudioClipSettings {
+            gain: 0.5,
+            speed: 1.5,
+        };
+        project.tracks[4].regions[0].clip.audio = audio;
+        save(&project, &path).unwrap();
+        let loaded = open(&path).unwrap();
+        assert_eq!(loaded.tracks[4].regions[0].clip.audio, audio);
+        assert_eq!(
+            envelope(&loaded.effects[0].automation[0].points, 4.0),
+            Some(0.5)
+        );
+
+        let mut bytes = V7_MAGIC.to_vec();
+        let codec = bincode::DefaultOptions::new();
+        codec.serialize_into(&mut bytes, &project.key).unwrap();
+        codec
+            .serialize_into(&mut bytes, &ProjectFile::encode(&project))
+            .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let legacy = open(&path).unwrap();
+        assert!(legacy.effects[0].automation.is_empty());
+        assert_eq!(
+            legacy.tracks[4].regions[0].clip.audio,
+            AudioClipSettings::default()
+        );
+
+        let mut bytes = V8_MAGIC.to_vec();
+        codec.serialize_into(&mut bytes, &project.key).unwrap();
+        codec
+            .serialize_into(
+                &mut bytes,
+                [project.effects[0].automation.clone()].as_slice(),
+            )
+            .unwrap();
+        codec
+            .serialize_into(&mut bytes, &ProjectFile::encode(&project))
+            .unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let legacy = open(&path).unwrap();
+        assert_eq!(legacy.effects[0].automation[0].points.len(), 2);
+        assert_eq!(
+            legacy.tracks[4].regions[0].clip.audio,
+            AudioClipSettings::default()
+        );
+    }
 
     #[test]
     fn project_key_round_trips_and_v6_remains_readable() {
@@ -1159,6 +1589,8 @@ mod tests {
             project.locators.len()
         );
         project.effects.push(Effect {
+            automation: Vec::new(),
+            render_state: None,
             target: 0,
             path: "Gain.vst3".into(),
             uid: "fixture".into(),

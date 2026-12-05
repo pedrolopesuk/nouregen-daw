@@ -88,15 +88,52 @@ pub(super) fn button(ui: &mut Ui, icon: Icon, active: bool, enabled: bool, hint:
     } else {
         response
     };
-    response.on_hover_text(hint)
+    let title = match icon {
+        Icon::Add => "Add",
+        Icon::Split => "Split",
+        Icon::Loop => "Loop",
+        Icon::Marker => "Locator",
+        Icon::Automation => "Automation",
+        Icon::Follow => "Follow",
+        Icon::Overview => "Overview",
+        Icon::Grid => "Grid",
+        Icon::Filter => "Filter",
+        Icon::Tag => "Label",
+        Icon::Left => "Previous",
+        Icon::Right => "Next",
+        Icon::Close => "Close",
+        Icon::Core => "Core Library",
+        Icon::Keys => "Instrument",
+        Icon::Wave => "Audio",
+        Icon::Notes => "MIDI Notes",
+        Icon::Plug => "Plug-ins",
+        Icon::Clock => "Time",
+        Icon::Folder => "Folder",
+        Icon::Bookmark => "Bookmark",
+        Icon::Play => "Play",
+        Icon::Stop => "Stop",
+        Icon::Settings => "Settings",
+        Icon::Window => "Open Window",
+        Icon::More => "More Options",
+        Icon::Pencil => "Draw",
+        Icon::Velocity => "Velocity",
+        Icon::Fit => "Fit",
+        Icon::Fold => "Fold",
+        Icon::Headphones => "Audition",
+        Icon::Info => "Device Information",
+        Icon::Dot => "Record",
+    };
+    let (name, description) = hint.split_once(" · ").unwrap_or((title, hint));
+    response.control_info(name, description)
 }
 
 pub(super) fn paint(p: &Painter, center: Pos2, icon: Icon, ink: Color32) {
+    center_icon(p, center, || paint_paths(p, center, icon, ink));
+}
+
+fn paint_paths(p: &Painter, center: Pos2, icon: Icon, ink: Color32) {
     let ink = control_skin::palette(p.ctx()).ink(ink);
-    let c = pos2(
-        p.round_to_pixel_center(center.x),
-        p.round_to_pixel_center(center.y),
-    );
+    let c = center;
     let stroke = Stroke::new(1.35_f32, ink);
     let point = |x, y| c + vec2(x, y);
     let line = |x1, y1, x2, y2| p.line_segment([point(x1, y1), point(x2, y2)], stroke);

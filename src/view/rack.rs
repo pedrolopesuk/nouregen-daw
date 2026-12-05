@@ -4,13 +4,18 @@ pub(super) const TALL: f32 = 184.0;
 pub(super) const HEADER: f32 = 31.0;
 pub(super) const GAP: f32 = 7.0;
 const CARD_RADIUS: u8 = 5;
+pub(super) const CONTROL_WIDTH: f32 = 75.0;
+pub(super) const CONTROL_STRIP_HEIGHT: f32 = 88.0;
+pub(super) const CONTROL_SPACING: f32 = 4.0;
+pub(super) const DISPLAY_MIN_HEIGHT: f32 = 48.0;
 
 #[derive(Clone, Copy)]
 pub(super) enum Width {
     Utility,
     Narrow,
     Standard,
-    Wide,
+    Controls(usize),
+    MasterMeter,
 }
 
 impl Width {
@@ -19,9 +24,35 @@ impl Width {
             Self::Utility => 112.0,
             Self::Narrow => 172.0,
             Self::Standard => 248.0,
-            Self::Wide => 316.0,
+            Self::Controls(count) => (control_strip_width(count) + 14.0).max(248.0),
+            Self::MasterMeter => 650.0,
         }
     }
+}
+
+pub(super) fn control_strip_width(count: usize) -> f32 {
+    count as f32 * CONTROL_WIDTH + count.saturating_sub(1) as f32 * CONTROL_SPACING
+}
+
+pub(super) fn control_divider(p: &Painter, left: Rect, right: Rect) {
+    let x = p.round_to_pixel_center((left.right() + right.left()) * 0.5);
+    let top = left.top().max(right.top()) + 7.0;
+    let bottom = left.bottom().min(right.bottom()) - 7.0;
+    p.vline(x, top..=bottom, row_divider(p));
+}
+
+pub(super) fn display_divider(p: &Painter, display: Rect, controls: Rect) {
+    if controls.top() > display.bottom() {
+        let y = p.round_to_pixel_center((display.bottom() + controls.top()) * 0.5);
+        p.hline(display.x_range(), y, row_divider(p));
+    }
+}
+
+fn row_divider(p: &Painter) -> Stroke {
+    Stroke::new(
+        1.0 / p.pixels_per_point(),
+        control_skin::palette(p.ctx()).grid_ink(55),
+    )
 }
 
 pub(super) fn card(

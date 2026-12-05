@@ -341,7 +341,7 @@ impl Attempt {
                 query.append_pair("prompt", "consent");
             }
         } else {
-            query.append_pair("agent_name_hint", "Tandem");
+            query.append_pair("agent_name_hint", "Nouregen");
         }
         drop(query);
         url.into()
@@ -362,18 +362,22 @@ impl Attempt {
                 browser_reply(
                     &mut stream,
                     "404 Not Found",
-                    "This Tandem sign-in session is unavailable.",
+                    "This Nouregen sign-in session is unavailable.",
                 );
                 continue;
             };
             let result = self.exchange(&url, cancelled);
             if result.is_ok() {
-                browser_reply(&mut stream, "200 OK", "Sign-in complete. Return to Tandem.");
+                browser_reply(
+                    &mut stream,
+                    "200 OK",
+                    "Sign-in complete. Return to Nouregen.",
+                );
             } else {
                 browser_reply(
                     &mut stream,
                     "400 Bad Request",
-                    "Sign-in did not complete. Return to Tandem for details.",
+                    "Sign-in did not complete. Return to Nouregen for details.",
                 );
             }
             return result;
@@ -658,7 +662,8 @@ fn verify_identity(token: &str, client: &str, nonce: Option<&str>) -> Result<Ide
 
 fn revoke(account: &Account) -> Result<(), String> {
     let failed = || {
-        "Signed out locally. You can remove Tandem's authorization in ChatGPT settings.".to_owned()
+        "Signed out locally. You can remove Nouregen's authorization in ChatGPT settings."
+            .to_owned()
     };
     let mut response = oauth_http()
         .get("https://auth.openai.com/.well-known/openid-configuration")
@@ -708,9 +713,9 @@ fn revoke(account: &Account) -> Result<(), String> {
 
 fn lock_account() -> Result<File, String> {
     let path = crate::browser::workspace_file("assistant-chatgpt.lock")
-        .ok_or("Could not find Tandem settings.")?;
-    fs::create_dir_all(path.parent().ok_or("Could not find Tandem settings.")?)
-        .map_err(|_| "Could not create the Tandem settings folder.")?;
+        .ok_or("Could not find Nouregen settings.")?;
+    fs::create_dir_all(path.parent().ok_or("Could not find Nouregen settings.")?)
+        .map_err(|_| "Could not create the Nouregen settings folder.")?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -719,7 +724,7 @@ fn lock_account() -> Result<File, String> {
         .open(path)
         .map_err(|_| "Could not lock the local ChatGPT session.")?;
     file.try_lock()
-        .map_err(|_| "Another Tandem window is updating the ChatGPT connection. Try again.")?;
+        .map_err(|_| "Another Nouregen window is updating the ChatGPT connection. Try again.")?;
     Ok(file)
 }
 
@@ -842,7 +847,7 @@ mod tests {
         );
         assert_eq!(
             parameter(&url, "agent_name_hint").as_deref(),
-            Some("Tandem")
+            Some("Nouregen")
         );
         assert_eq!(
             parameter(&url, "redirect_uri").as_deref(),

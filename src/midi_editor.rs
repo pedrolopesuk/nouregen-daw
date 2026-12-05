@@ -65,7 +65,7 @@ impl Default for MidiEditor {
             step: 0.25,
             snap: true,
             draw: false,
-            velocity_lane: true,
+            velocity_lane: false,
             fold: false,
             fold_scale: false,
             fit_pitch: true,
@@ -617,7 +617,7 @@ impl Workstation {
                 i.events.iter().any(|e| matches!(e, Event::Cut)),
                 i.events
                     .iter()
-                    .any(|e| matches!(e, Event::Paste(text) if text == "Tandem MIDI notes")),
+                    .any(|e| matches!(e, Event::Paste(text) if text == "Nouregen MIDI notes")),
             )
         });
         let cut = cut || cmd(Key::X);
@@ -632,7 +632,7 @@ impl Workstation {
             for n in &mut self.midi.clipboard {
                 n.beat -= anchor;
             }
-            ctx.copy_text("Tandem MIDI notes".into());
+            ctx.copy_text("Nouregen MIDI notes".into());
         }
         if (cut || plain(Key::Delete) || plain(Key::Backspace)) && !self.midi.picked.is_empty() {
             let edited = notes

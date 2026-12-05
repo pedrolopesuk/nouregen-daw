@@ -3,8 +3,14 @@ mod assistant;
 mod browser;
 mod clip;
 mod control_skin;
+mod device_visuals;
+mod eq;
+mod matrix;
+pub(crate) use eq::chart_focused as eq_chart_focused;
 mod hardware;
 mod icons;
+mod info;
+use info::InfoTip;
 mod piano;
 mod preferences;
 mod rack;
@@ -29,9 +35,13 @@ use eframe::egui::{
     self, Align, Align2, Color32, Context, FontId, Frame, Layout, Margin, Painter, Pos2, Rect,
     Response, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
+use egui::emath::GuiRounding;
 
 const SHELL: Color32 = Color32::from_gray(48);
 const PANEL: Color32 = Color32::from_gray(41);
+const UTILITY_BASE_HEIGHT: f32 = 120.0;
+const MONITOR_ROW_GAP: f32 = 4.0;
+const SESSION_MIX_RESIZE_HEIGHT: f32 = 7.0;
 const CANVAS: Color32 = Color32::from_gray(33);
 const LINE: Color32 = Color32::from_rgb(61, 65, 68);
 const MUTED: Color32 = Color32::from_rgb(163, 171, 175);
@@ -39,6 +49,8 @@ const TEXT: Color32 = Color32::from_rgb(232, 235, 236);
 const BLUE: Color32 = Color32::from_rgb(139, 199, 232);
 const MINT: Color32 = Color32::from_rgb(119, 211, 162);
 const HEAD: f32 = 232.0;
+const ARRANGEMENT_TITLE_HEIGHT: f32 = 19.0;
+const TRACK_TITLE_HEIGHT: f32 = 28.0;
 const INSPECTOR: f32 = 264.0;
 const INSPECTOR_MIN: f32 = 206.0;
 const INSPECTOR_MAX: f32 = 560.0;
@@ -66,7 +78,7 @@ fn resize_vertical_section(
     let response = ui
         .interact(grip, id, Sense::click_and_drag())
         .on_hover_and_drag_cursor(egui::CursorIcon::ResizeVertical)
-        .on_hover_text(label);
+        .info_tip(label);
     let palette = control_skin::palette(ui.ctx());
     ui.painter().rect_filled(
         Rect::from_center_size(grip.center(), vec2(24.0, 2.0)),
@@ -142,35 +154,91 @@ fn text(p: &Painter, at: Pos2, align: Align2, value: impl ToString, size: f32, c
 
 fn compact(ui: &mut Ui, label: &str, active: bool) -> Response {
     let palette = control_skin::palette(ui.ctx());
-    let content = RichText::new(label)
-        .size(11.7)
-        .color(control_skin::palette(ui.ctx()).ink(TEXT));
-    let response = if active {
-        ui.add(
-            egui::Button::new(content)
-                .fill(palette.selected())
-                .stroke(Stroke::new(1.0_f32, palette.focus_border())),
-        )
+    let content = RichText::new(label).size(11.7).color(palette.ink(TEXT));
+    let (fill, border) = if active {
+        (palette.selected(), palette.focus_border())
     } else {
-        ui.add(
-            egui::Button::new(content)
-                .fill(palette.shell)
-                .stroke(Stroke::new(1.0_f32, palette.control_border())),
-        )
+        (palette.shell, palette.control_border())
     };
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    ui.add(centered_button(
+        egui::Button::new(content)
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, border)),
+    ))
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+const STOCK_PAGE_SIZE: usize = 4;
+
+fn stock_columns(device: crate::core_library::Device, count: usize) -> usize {
+    if crate::matrix::kind(device.id).is_some() {
+        8
+    } else if device.id == crate::core_library::eq12::KEY {
+        7
+    } else if count > 6 {
+        STOCK_PAGE_SIZE + 1
+    } else {
+        count
+    }
+}
+
+fn stock_selector(
+    ui: &mut Ui,
+    label: &str,
+    selected: &mut usize,
+    enabled: bool,
+    options: Vec<String>,
+) -> Rect {
+    let (cell, response) = ui.allocate_exact_size(
+        vec2(rack::CONTROL_WIDTH, rack::CONTROL_STRIP_HEIGHT),
+        Sense::hover(),
+    );
+    control_skin::centered_label(
+        ui.painter(),
+        cell.with_max_y(cell.top() + 20.0),
+        label,
+        10.5,
+        MUTED,
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt(response.id)
+            .max_rect(cell.with_min_y(cell.top() + 31.0))
+            .layout(Layout::top_down(Align::Center)),
+    );
+    child.set_clip_rect(child.clip_rect().intersect(cell));
+    let spacing = child.spacing_mut();
+    spacing.button_padding.x = 4.0;
+    spacing.icon_width = 9.0;
+    spacing.icon_spacing = 3.0;
+    *selected = (*selected).min(options.len() - 1);
+    child.add_enabled_ui(enabled, |ui| {
+        egui::ComboBox::from_id_salt("stock-choice")
+            .selected_text(RichText::new(&options[*selected]).size(10.5))
+            .width(cell.width() - 4.0)
+            .show_ui(ui, |ui| {
+                for (i, option) in options.iter().enumerate() {
+                    if ui.selectable_value(selected, i, option).clicked() {
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .disabled_info_tip("Controlled by device automation");
+    });
+    cell
 }
 
 fn instrument_menu(ui: &mut Ui) -> Option<Option<Instrument>> {
     let mut result = None;
     for instrument in Instrument::ALL {
-        if ui.button(format!("{instrument:?} · MIDI")).clicked() {
+        if text_button(ui, format!("{instrument:?} · MIDI")).clicked() {
             result = Some(Some(instrument));
             ui.close();
         }
     }
     ui.separator();
-    if ui.button("Audio track").clicked() {
+    if text_button(ui, "Audio track").clicked() {
         result = Some(None);
         ui.close();
     }
@@ -179,6 +247,7 @@ fn instrument_menu(ui: &mut Ui) -> Option<Option<Instrument>> {
 
 impl Workstation {
     pub fn draw(&mut self, ctx: &Context) {
+        info::begin(ctx);
         self.control_set
             .install(ctx, self.custom_controls, self.workspace_theme);
         let palette = control_skin::palette(ctx);
@@ -216,12 +285,13 @@ impl Workstation {
                 .show(ctx, |_| {});
         }
         let library_fits = self.library_fits_beside_assistant(ctx);
-        if self.full_height_library && library_fits {
+        let full_height_library = self.full_height_library && !info::is_open(ctx);
+        if full_height_library && library_fits {
             self.library_dock(ctx);
         }
         self.assistant_dock(ctx);
         self.detail_docks(ctx);
-        if !self.full_height_library && library_fits {
+        if !full_height_library && library_fits {
             self.library_dock(ctx);
         }
         self.floating_device(ctx);
@@ -236,7 +306,11 @@ impl Workstation {
                 }
                 round_content(ui.painter(), bounds, PANE_RADIUS, palette.workspace());
             });
+        info::draw(ctx);
         self.preferences_window(ctx);
+        self.audio_export_dialog(ctx);
+        self.bounce_window(ctx);
+        self.render_progress(ctx);
         if let Some(index) = self.custom_controls_window {
             let mut open = true;
             let set = ControlSet::CUSTOM[index];
@@ -280,13 +354,13 @@ impl Workstation {
                         );
                     });
                     ui.horizontal(|ui| {
-                        if ui.button("Insert").clicked()
+                        if text_button(ui, "Insert").clicked()
                             || ui.input(|i| i.key_pressed(egui::Key::Enter))
                         {
                             self.arrange_ripple(Ripple::Insert, Some(beats));
                             close = true;
                         }
-                        if ui.button("Cancel").clicked()
+                        if text_button(ui, "Cancel").clicked()
                             || ui.input(|i| i.key_pressed(egui::Key::Escape))
                         {
                             close = true;
@@ -388,6 +462,11 @@ impl Workstation {
             .show(ctx, |ui| {
                 let content = ui.available_rect_before_wrap();
                 ui.set_min_size(content.size());
+                let content = if !(self.editor || self.devices) {
+                    info::reserve_library(ui).unwrap_or(content)
+                } else {
+                    content
+                };
                 let panel = ui.clip_rect();
                 let list_right = panel.right() - 1.0;
                 let mut child = ui.new_child(
@@ -416,7 +495,7 @@ impl Workstation {
                 let grip = ui
                     .interact(hit, ui.id().with("width-resize"), Sense::click_and_drag())
                     .on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal)
-                    .on_hover_text("Drag to resize Library. Double-click to reset width.");
+                    .info_tip("Drag to resize Library. Double-click to reset width.");
                 if grip.drag_started()
                     && let Some(origin) = ui.input(|i| i.pointer.press_origin())
                 {
@@ -445,8 +524,9 @@ impl Workstation {
 
     fn detail_docks(&mut self, ctx: &Context) {
         let window = ctx.content_rect().height();
+        let clip_ceiling = (window - 230.0).max(160.0);
         if self.editor && self.devices {
-            self.detail_dock(
+            let device_height = self.detail_dock(
                 ctx,
                 "stacked-device-dock",
                 DetailPane::Devices,
@@ -458,12 +538,18 @@ impl Workstation {
                 "stacked-clip-dock",
                 DetailPane::Clip,
                 195.0,
-                150.0..=(window * 0.25).clamp(155.0, 300.0),
+                150.0..=(clip_ceiling - device_height).max(150.0),
             );
         } else if self.editor || self.devices {
             let max = ((window - 650.0) * 0.76 + 221.0).clamp(211.0, 380.0);
             if self.editor {
-                self.detail_dock(ctx, "detail-clip", DetailPane::Clip, 258.0, 160.0..=max);
+                self.detail_dock(
+                    ctx,
+                    "detail-clip",
+                    DetailPane::Clip,
+                    258.0,
+                    160.0..=clip_ceiling,
+                );
             } else {
                 self.detail_dock(
                     ctx,
@@ -483,7 +569,7 @@ impl Workstation {
         pane: DetailPane,
         initial_height: f32,
         range: std::ops::RangeInclusive<f32>,
-    ) {
+    ) -> f32 {
         let id = egui::Id::new(panel).with("height");
         let limits = |value: f32| value.clamp(*range.start(), *range.end());
         let height = limits(
@@ -501,7 +587,17 @@ impl Workstation {
             }))
             .show(ctx, |ui| {
                 let bounds = ui.clip_rect();
-                self.dock_contents(ui, pane);
+                if let Some(rect) = info::reserve(ui) {
+                    let mut contents = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("dock-beside-info")
+                            .max_rect(rect),
+                    );
+                    contents.set_clip_rect(rect);
+                    self.dock_contents(&mut contents, pane);
+                } else {
+                    self.dock_contents(ui, pane);
+                }
                 let grab = Rect::from_min_size(bounds.min, vec2(bounds.width(), gap));
                 let grip = ui
                     .interact(grab, id.with("grip"), Sense::drag())
@@ -524,6 +620,7 @@ impl Workstation {
                     }
                 }
             });
+        height
     }
 
     fn dock_contents(&mut self, ui: &mut Ui, pane: DetailPane) {
@@ -560,14 +657,11 @@ impl Workstation {
             self.show_detail(pane, alt);
         }
         response.context_menu(|ui| {
-            if ui
-                .button(if visible { "Hide panel" } else { "Show panel" })
-                .clicked()
-            {
+            if text_button(ui, if visible { "Hide panel" } else { "Show panel" }).clicked() {
                 self.toggle_detail(pane);
                 ui.close();
             }
-            if ui.button("Show both panels").clicked() {
+            if text_button(ui, "Show both panels").clicked() {
                 self.editor = true;
                 self.devices = true;
                 self.detail_focus = pane;
@@ -590,7 +684,7 @@ impl Workstation {
             active.map_or(BLUE, |t| track_color(t.color))
         };
         if target != MASTER_CHANNEL && !can_track {
-            if ui.button("Open Master devices").clicked() {
+            if text_button(ui, "Open Master devices").clicked() {
                 self.select_master();
             }
             return;
@@ -635,12 +729,19 @@ impl Workstation {
             .effects
             .iter()
             .enumerate()
-            .filter_map(|(i, x)| (x.target == target).then_some(i))
+            .filter_map(|(i, x)| {
+                (x.target == target && !crate::channel_strip::is_utility(x)).then_some(i)
+            })
             .collect();
         let (midi_devices, audio_devices): (Vec<_>, Vec<_>) =
             indices.iter().copied().partition(|&index| {
                 crate::core_library::identify(&self.project.effects[index])
                     .is_some_and(|device| device.midi)
+            });
+        let (matrix_devices, audio_devices): (Vec<_>, Vec<_>) =
+            audio_devices.into_iter().partition(|&index| {
+                crate::core_library::identify(&self.project.effects[index])
+                    .is_some_and(|device| crate::matrix::kind(device.id).is_some())
             });
         egui::ScrollArea::horizontal()
             .id_salt(("devices", target))
@@ -654,6 +755,9 @@ impl Workstation {
                     }
                     if target != MASTER_CHANNEL {
                         self.source_device(ui, target, icon_color, expanded);
+                    }
+                    for (order, &index) in matrix_devices.iter().enumerate() {
+                        self.effect_device(ui, index, order, &matrix_devices, expanded);
                     }
                     for (order, &index) in audio_devices.iter().enumerate() {
                         self.effect_device(ui, index, order, &audio_devices, expanded);
@@ -671,7 +775,7 @@ impl Workstation {
                             if response.hovered() { BLUE } else { MUTED },
                         );
                         if response
-                            .on_hover_text("Browse devices or drop one here")
+                            .info_tip("Browse devices or drop one here")
                             .clicked()
                         {
                             self.browser = true;
@@ -689,7 +793,7 @@ impl Workstation {
             ("Browse MIDI effects", crate::browser::Scope::MidiEffects),
             ("Browse plug-ins", crate::browser::Scope::Plugins),
         ] {
-            if ui.button(label).clicked() {
+            if text_button(ui, label).clicked() {
                 self.browser = true;
                 self.library.navigate(scope);
                 ui.close();
@@ -697,7 +801,7 @@ impl Workstation {
         }
         ui.menu_button("Load VST3", |ui| {
             for (label, bundle) in [("Plug-in file…", false), ("Bundle folder…", true)] {
-                if ui.button(label).clicked() {
+                if text_button(ui, label).clicked() {
                     self.browse_effect(target, bundle);
                     ui.close();
                 }
@@ -712,12 +816,12 @@ impl Workstation {
         }
         if target == MASTER_CHANNEL {
             if self.project.tracks.get(self.track).is_some()
-                && ui.button("Selected track devices").clicked()
+                && text_button(ui, "Selected track devices").clicked()
             {
                 self.device_master = false;
                 ui.close();
             }
-        } else if ui.button("Master devices").clicked() {
+        } else if text_button(ui, "Master devices").clicked() {
             self.select_master();
             ui.close();
         }
@@ -767,11 +871,12 @@ impl Workstation {
                         }
                     });
                 if expanded {
-                    ui.add_space(14.0);
-                    caption(ui, "Track signal");
-                    let (meter, _) =
-                        ui.allocate_exact_size(vec2(width.points() - 17.0, 9.0), Sense::hover());
-                    level_strip(ui.painter(), meter, self.track_peak(track_index), false);
+                    let height = (ui.available_height() - 6.0).max(rack::DISPLAY_MIN_HEIGHT);
+                    let levels = self
+                        .engine
+                        .as_ref()
+                        .map_or([0.0; 2], |engine| engine.meter.track_stereo(track_index));
+                    device_visuals::instrument(ui, current, levels, height);
                 }
             } else if expanded {
                 self.audio_input_panel(ui, track_index);
@@ -825,7 +930,7 @@ impl Workstation {
                         }
                     });
                 if compact(ui, "↻", false)
-                    .on_hover_text("Refresh input devices")
+                    .info_tip("Refresh input devices")
                     .clicked()
                 {
                     self.input_devices = Some(crate::input::devices());
@@ -875,7 +980,7 @@ impl Workstation {
         }
         ui.horizontal(|ui| {
             if compact(ui, if armed { "Armed" } else { "Arm" }, armed)
-                .on_hover_text("Record arm · Shift+F9")
+                .info_tip("Record arm · Shift+F9")
                 .clicked()
             {
                 self.arm_input(track);
@@ -883,10 +988,12 @@ impl Workstation {
             if ui
                 .add_enabled(
                     !recording,
-                    egui::Button::new(if active { "Monitor on" } else { "Monitor off" })
-                        .selected(active),
+                    centered_button(
+                        egui::Button::new(if active { "Monitor on" } else { "Monitor off" })
+                            .selected(active),
+                    ),
                 )
-                .on_hover_text("Pass this input to the stereo output")
+                .info_tip("Pass this input to the stereo output")
                 .clicked()
             {
                 self.toggle_input_monitor(track);
@@ -906,14 +1013,17 @@ impl Workstation {
     ) {
         let effect = &self.project.effects[index];
         let enabled = effect.enabled;
-        let name = effect.name.clone();
         let device = crate::core_library::identify(effect);
-        let count = effect.controls.len();
-        let width = if device.is_some() && count > 4 {
-            rack::Width::Wide
+        let matrix = device.is_some_and(|device| crate::matrix::kind(device.id).is_some());
+        let name = if matrix {
+            format!("{}  ·  BETA", effect.name)
         } else {
-            rack::Width::Standard
+            effect.name.clone()
         };
+        let count = effect.controls.len();
+        let width = device.map_or(rack::Width::Standard, |device| {
+            rack::Width::Controls(stock_columns(device, count))
+        });
         let native_editor = device.is_none()
             && self
                 .engine
@@ -966,14 +1076,17 @@ impl Workstation {
                 });
                 if power
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text(hint)
+                    .info_tip(hint)
                     .clicked()
                 {
                     mutation = Some((0, index, index));
                 }
                 ui.add_space(34.0);
                 let (title_rect, title) = ui.allocate_exact_size(
-                    vec2(width.points() - 138.0, CONTROL_HEIGHT),
+                    vec2(
+                        width.points() - if matrix { 169.0 } else { 138.0 },
+                        CONTROL_HEIGHT,
+                    ),
                     Sense::drag(),
                 );
                 let p = ui.painter();
@@ -990,7 +1103,7 @@ impl Workstation {
                 title.dnd_set_drag_payload(DeviceDrag(index));
                 title
                     .on_hover_and_drag_cursor(egui::CursorIcon::Grab)
-                    .on_hover_text(format!("{name} · Drag to reorder"));
+                    .info_tip(format!("{name} · Drag to reorder"));
                 let hint = match (device.is_some(), opened) {
                     (true, false) => "Open device controls in a separate window",
                     (true, true) => "Close device controls",
@@ -1018,32 +1131,36 @@ impl Workstation {
                         self.toggle_plugin_window(index);
                     }
                 }
+                if matrix && let Some(device) = device {
+                    let info = icons::button(ui, icons::Icon::Info, false, true, device.purpose());
+                    egui::Popup::menu(&info).show(|ui| {
+                        ui.set_max_width(320.0);
+                        ui.label(device.purpose());
+                        ui.label("Matrix stages run after track faders and before Master inserts.");
+                    });
+                }
                 let menu = icons::button(ui, icons::Icon::More, false, true, "Device options");
                 egui::Popup::menu(&menu).show(|ui| {
                     ui.menu_button("Parameters", |ui| {
                         ui.set_min_width(285.0);
                         self.effect_parameter_list(ui, index);
                     });
-                    if order > 0 && ui.button("Move earlier").clicked() {
+                    if order > 0 && text_button(ui, "Move earlier").clicked() {
                         mutation = Some((1, index, chain[order - 1]));
                         ui.close();
                     }
-                    if order + 1 < chain.len() && ui.button("Move later").clicked() {
+                    if order + 1 < chain.len() && text_button(ui, "Move later").clicked() {
                         mutation = Some((1, index, chain[order + 1]));
                         ui.close();
                     }
-                    if ui.button("Remove device").clicked() {
+                    if text_button(ui, "Remove device").clicked() {
                         mutation = Some((2, index, index));
                         ui.close();
                     }
                 });
             });
             if expanded && let Some(device) = device {
-                let height = (ui.available_height() - 86.0).max(47.0);
-                if !self.stock_display(ui, index, device, height) {
-                    ui.add_space(((ui.available_height() - 76.0) * 0.4).max(5.0));
-                }
-                self.stock_controls(ui, index, device, accent);
+                self.stock_panel(ui, index, device, accent);
             } else if expanded && native_editor && count > 0 {
                 self.effect_xy_pad(ui, index, accent);
             } else if expanded && count > 0 {
@@ -1082,173 +1199,182 @@ impl Workstation {
         }
     }
 
-    fn stock_controls(
+    fn stock_panel(
         &mut self,
         ui: &mut Ui,
         index: usize,
         device: crate::core_library::Device,
         accent: Color32,
     ) {
+        if crate::matrix::kind(device.id).is_some() {
+            self.matrix_panel(ui, index, device);
+            return;
+        }
+        if device.id == crate::core_library::eq12::KEY {
+            self.eq_workbench(ui, index, device, false);
+            return;
+        }
+        let height = (ui.available_height() - rack::CONTROL_STRIP_HEIGHT - 8.0)
+            .max(rack::DISPLAY_MIN_HEIGHT);
         let count = self.project.effects[index].controls.len();
-        let width =
-            count as f32 * (54.0 + ui.spacing().item_spacing.x) - ui.spacing().item_spacing.x;
-        if width <= ui.available_width() {
-            let inset = (ui.available_width() - width) * 0.5;
-            ui.horizontal(|ui| {
-                ui.add_space(inset);
-                for parameter in 0..count {
-                    self.stock_knob(ui, index, parameter, device, accent);
-                }
-            });
+        let columns = stock_columns(device, count);
+        let pages = if count > 6 {
+            count.div_ceil(STOCK_PAGE_SIZE)
         } else {
-            ui.horizontal_wrapped(|ui| {
-                for parameter in 0..count {
-                    self.stock_knob(ui, index, parameter, device, accent);
-                }
-            });
+            1
+        };
+        let page_id = ui.id().with(("stock-page", device.id, index));
+        let mut page = ui
+            .ctx()
+            .data(|data| data.get_temp::<usize>(page_id))
+            .unwrap_or(0)
+            .min(pages - 1);
+        let meter = self
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.device_meters.get(index)?.clone())
+            .filter(|_| self.project.effects[index].enabled);
+        let levels = meter
+            .as_ref()
+            .map_or([0.0, 1.0, 0.0], |meter| meter.levels());
+        let rate = self.engine.as_ref().map_or(48_000, |engine| engine.rate);
+        let beat = self.playing().then(|| self.beat());
+        let rect = Rect::from_min_size(
+            ui.next_widget_position(),
+            vec2(ui.available_width(), height),
+        );
+        let bands = if ui.is_rect_visible(rect) {
+            meter.as_ref().and_then(|meter| meter.bands(rate))
+        } else {
+            None
+        };
+        let values = device.values::<8>(&self.project.effects[index], beat);
+        if matches!(device.id, "peak-limiter" | "compressor") {
+            let threshold = values[usize::from(device.id == "peak-limiter")];
+            self.dynamics_panel(ui, index, threshold, levels, height);
+        } else {
+            device_visuals::effect(ui, device, values, levels, bands, rate as f32, height);
         }
-    }
-
-    fn stock_display(
-        &self,
-        ui: &mut Ui,
-        index: usize,
-        device: crate::core_library::Device,
-        height: f32,
-    ) -> bool {
-        match device.id {
-            "peak-limiter" | "compressor" => self.dynamics_panel(ui, index, device, height),
-            "eq" | "echo" | "room-reverb" => {
-                let effect = &self.project.effects[index];
-                let values = std::array::from_fn::<f32, 3, _>(|i| device.value(effect, i));
-                let palette = control_skin::palette(ui.ctx());
-                let (plot, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-                let p = ui.painter();
-                control_skin::well(p, plot, CONTENT_RADIUS);
-                let body = plot.shrink2(vec2(7.0, 5.0));
-                let axis = Rect::from_min_max(body.min, body.right_bottom() - vec2(0.0, 12.0));
-                for i in 1..4 {
-                    let t = i as f32 * 0.25;
-                    let stroke = Stroke::new(1.0_f32, palette.grid_ink(22));
-                    p.vline(axis.left() + t * axis.width(), axis.y_range(), stroke);
-                    p.hline(axis.x_range(), axis.bottom() - t * axis.height(), stroke);
-                }
-                let point = |t: f32, y: f32| {
-                    pos2(
-                        axis.left() + t * axis.width(),
-                        axis.bottom() - y * axis.height(),
-                    )
-                };
-                let (left, right): (&str, String) = match device.id {
-                    "eq" => {
-                        let rate = self.engine.as_ref().map_or(48_000, |engine| engine.rate) as f32;
-                        let gains = values.map(|db| 10_f32.powf(db / 20.0));
-                        let one_pole = |hz: f32, omega: f32| {
-                            let z = (-std::f32::consts::TAU * hz.min(rate * 0.45) / rate).exp();
-                            let real = 1.0 - z * omega.cos();
-                            let imag = z * omega.sin();
-                            let norm = (1.0 - z) / (real * real + imag * imag);
-                            [real * norm, -imag * norm]
-                        };
-                        let curve = (0..=84)
-                            .map(|i| {
-                                let t = i as f32 / 84.0;
-                                let freq = 20.0 * 1000_f32.powf(t);
-                                let omega = std::f32::consts::TAU * freq / rate;
-                                let low = one_pole(220.0, omega);
-                                let high = one_pole(3200.0, omega);
-                                let a = gains[0] - gains[1];
-                                let b = gains[1] - gains[2];
-                                let re = gains[2] + a * low[0] + b * high[0];
-                                let im = a * low[1] + b * high[1];
-                                let db = 20.0 * re.hypot(im).max(0.0001).log10();
-                                point(t, (0.5 + db / 36.0).clamp(0.0, 1.0))
-                            })
-                            .collect();
-                        p.add(egui::Shape::line(
-                            curve,
-                            Stroke::new(1.5_f32, palette.ink(MINT)),
-                        ));
-                        ("20 Hz", "20 kHz".into())
-                    }
-                    "echo" => {
-                        for tap in 1..=8 {
-                            let amp = (values[1] * 0.01).powi(tap - 1);
-                            let time = tap as f32 / 9.0;
-                            p.line_segment(
-                                [point(time, 0.0), point(time, amp)],
-                                Stroke::new(
-                                    2.0_f32,
-                                    palette.ink(if tap % 2 == 1 { BLUE } else { MINT }),
-                                ),
-                            );
-                        }
-                        ("Echo taps", format!("{:.0} ms apart", values[0]))
-                    }
-                    _ => {
-                        let duration = values[1];
-                        let axis_time = 10.0_f32;
-                        let curve = (0..=48)
-                            .map(|i| {
-                                let t = i as f32 / 48.0;
-                                point(t, (1.0 - t * axis_time / duration).max(0.0))
-                            })
-                            .collect();
-                        p.add(egui::Shape::line(
-                            curve,
-                            Stroke::new(1.5_f32, palette.ink(BLUE)),
-                        ));
-                        ("Decay setting", format!("{duration:.1} s"))
-                    }
-                };
-                text(p, body.left_bottom(), Align2::LEFT_BOTTOM, left, 9.0, MUTED);
-                text(
-                    p,
-                    body.right_bottom(),
-                    Align2::RIGHT_BOTTOM,
-                    right,
-                    9.0,
-                    MUTED,
-                );
+        let inset = ((ui.available_width() - rack::control_strip_width(columns)) * 0.5).max(0.0);
+        let controls_row = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = rack::CONTROL_SPACING;
+            ui.add_space(inset);
+            let mut previous = None;
+            if pages > 1 {
+                previous = Some(stock_selector(
+                    ui,
+                    "Controls",
+                    &mut page,
+                    true,
+                    (0..pages)
+                        .map(|i| {
+                            if let Some(label) = match device.id {
+                                "spectral-soother" => ["Dynamics", "Range & mix"].get(i),
+                                "resonance-reducer" => ["Bands", "Dynamics"].get(i),
+                                "multiband-compressor" => ["Thresholds", "Split & time"].get(i),
+                                _ => None,
+                            } {
+                                (*label).to_owned()
+                            } else {
+                                format!("{} / {pages}", i + 1)
+                            }
+                        })
+                        .collect(),
+                ));
             }
-            _ => return false,
-        }
-        true
+            let start = page * STOCK_PAGE_SIZE;
+            let end = if pages > 1 {
+                (start + STOCK_PAGE_SIZE).min(count)
+            } else {
+                count
+            };
+            for parameter in start..end {
+                let spec = &self.project.effects[index].controls[parameter];
+                let options = device.options(spec.id);
+                let cell = if options.is_empty() {
+                    self.stock_knob(ui, index, parameter, device, accent)
+                } else {
+                    let id = spec.id;
+                    let label = spec.name.clone();
+                    let mut choice = device
+                        .value_at(&self.project.effects[index], id as usize, beat)
+                        .round() as usize;
+                    let current = choice;
+                    let automation = self.project.effects[index]
+                        .automation
+                        .iter()
+                        .any(|lane| lane.id == id);
+                    let cell = stock_selector(
+                        ui,
+                        &label,
+                        &mut choice,
+                        !automation,
+                        options.iter().map(ToString::to_string).collect(),
+                    );
+                    if choice != current {
+                        self.edit();
+                        self.project.effects[index].controls[parameter].value =
+                            choice as f64 / (options.len() - 1) as f64;
+                    }
+                    cell
+                };
+                if let Some(left) = previous {
+                    rack::control_divider(ui.painter(), left, cell);
+                }
+                previous = Some(cell);
+            }
+        });
+        rack::display_divider(ui.painter(), rect, controls_row.response.rect);
+        ui.ctx().data_mut(|data| data.insert_temp(page_id, page));
     }
 
     fn dynamics_panel(
         &self,
         ui: &mut Ui,
         index: usize,
-        device: crate::core_library::Device,
+        threshold: f32,
+        levels: [f32; 3],
         height: f32,
     ) {
         use std::collections::VecDeque;
 
-        // History, reduction scale and control order adapted from Xirius (MIT).
+        // History and reduction scale adapted from Xirius (MIT).
         // Copyright (c) 2026 The Xirius Authors. See licenses/Xirius-MIT.txt.
-        let effect = &self.project.effects[index];
-        let limiter = device.id == "peak-limiter";
-        let threshold = device.value(effect, usize::from(limiter));
-        let levels = self
-            .engine
-            .as_ref()
-            .and_then(|engine| {
-                let meter = engine.dynamics_meters.get(index)?.as_ref()?;
-                effect.enabled.then(|| meter.levels())
-            })
-            .unwrap_or([0.0, 1.0, 0.0]);
         let palette = control_skin::palette(ui.ctx());
         let (panel, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         let graph = Rect::from_min_max(panel.min, panel.right_bottom() - vec2(76.0, 0.0));
         control_skin::well(ui.painter(), graph, CONTENT_RADIUS);
-        let axes = graph.shrink2(vec2(4.0, 4.0));
+        let name = if self.project.effects[index].uid == "tandem:peak-limiter" {
+            "Ceiling"
+        } else {
+            "Threshold"
+        };
+        let label = format!("{name}  {threshold:.1} dBFS");
+        text(
+            ui.painter(),
+            graph.left_top() + vec2(6.0, 4.0),
+            Align2::LEFT_TOP,
+            "Signal history",
+            10.0,
+            TEXT,
+        );
+        text(
+            ui.painter(),
+            graph.right_top() + vec2(-6.0, 4.0),
+            Align2::RIGHT_TOP,
+            label,
+            9.0,
+            AMBER,
+        );
+        let axes = Rect::from_min_max(
+            graph.left_top() + vec2(5.0, 18.0),
+            graph.right_bottom() - vec2(5.0, 4.0),
+        );
         let db = |sample: f32| 20.0 * sample.max(0.0001).log10();
         let level_y =
-            |db: f32| axes.bottom() - ((db + 36.0) / 48.0).clamp(0.0, 1.0) * axes.height();
+            |db: f32| axes.bottom() - ((db + 60.0) / 66.0).clamp(0.0, 1.0) * axes.height();
         let reduction_y =
-            |sample| axes.top() + (-db(sample) / 12.0).clamp(0.0, 1.0) * axes.height();
+            |sample| axes.top() + (-db(sample) / 18.0).clamp(0.0, 1.0) * axes.height();
         let p = ui.painter().with_clip_rect(graph);
         for tick in [-24.0, -12.0, 0.0] {
             p.hline(
@@ -1283,7 +1409,7 @@ impl Workstation {
             history.clone()
         });
         if history.len() >= 2 {
-            for (channel, ink) in [MUTED, AMBER, MINT].into_iter().enumerate() {
+            for (channel, ink) in [BLUE, AMBER, MINT].into_iter().enumerate() {
                 let points = history
                     .iter()
                     .map(|&(time, values)| {
@@ -1302,43 +1428,15 @@ impl Workstation {
                 ));
             }
         }
-        for (channel, (label, ink)) in [("In", MUTED), ("GR", AMBER), ("Out", MINT)]
-            .into_iter()
-            .enumerate()
-        {
-            let x = graph.right() + 7.0 + channel as f32 * 23.0;
-            let column = Rect::from_min_size(
-                pos2(x, panel.top() + 2.0),
-                vec2(20.0, panel.height() - 15.0),
-            );
-            let p = ui.painter();
-            let value = db(levels[channel]);
-            control_skin::well(p, column, 3);
-            let ratio = if channel == 1 {
-                (-value / 12.0).clamp(0.0, 1.0)
-            } else {
-                ((value + 36.0) / 48.0).clamp(0.0, 1.0)
-            };
-            if ratio > 0.0 {
-                let fill = column.shrink(3.0);
-                p.rect_filled(
-                    Rect::from_min_max(
-                        pos2(fill.left(), fill.bottom() - fill.height() * ratio),
-                        fill.max,
-                    ),
-                    1,
-                    palette.ink(ink),
-                );
-            }
-            text(
-                p,
-                column.center_bottom() + vec2(0.0, 7.0),
-                Align2::CENTER_CENTER,
-                label,
-                8.5,
-                ink,
-            );
-        }
+        device_visuals::meters(
+            ui.painter(),
+            panel.with_min_x(graph.right() + 6.0),
+            &[
+                ("In", levels[0], BLUE, false),
+                ("GR", levels[1], AMBER, true),
+                ("Out", levels[2], MINT, false),
+            ],
+        );
     }
 
     fn effect_xy_pad(&mut self, ui: &mut Ui, index: usize, accent: Color32) {
@@ -1420,7 +1518,7 @@ impl Workstation {
         }
         let response = response
             .on_hover_cursor(egui::CursorIcon::Crosshair)
-            .on_hover_text(
+            .info_tip(
                 "Drag to change assigned parameters. X moves horizontally and Y moves vertically.",
             );
         ui.horizontal(|ui| {
@@ -1450,7 +1548,7 @@ impl Workstation {
                         }
                     })
                     .response
-                    .on_hover_text(format!("Assign the {label} axis · {name}"));
+                    .info_tip(format!("Assign the {label} axis · {name}"));
             }
         });
         if mapped != effect.xy {
@@ -1475,9 +1573,12 @@ impl Workstation {
         parameter: usize,
         device: crate::core_library::Device,
         accent: Color32,
-    ) {
+    ) -> Rect {
         let control = &self.project.effects[index].controls[parameter];
-        let (r, response) = ui.allocate_exact_size(vec2(54.0, 76.0), Sense::click_and_drag());
+        let (r, response) = ui.allocate_exact_size(
+            vec2(rack::CONTROL_WIDTH, rack::CONTROL_STRIP_HEIGHT),
+            Sense::click_and_drag(),
+        );
         let response = response.on_hover_cursor(egui::CursorIcon::ResizeVertical);
         let previous = control.value;
         let mut value = previous;
@@ -1515,36 +1616,37 @@ impl Workstation {
         let painter = ui.painter().with_clip_rect(r);
         control_skin::draw_knob(
             &painter,
-            r.center_top() + vec2(0.0, 37.0),
+            r.center_top() + vec2(0.0, 43.0),
             shown as f32,
-            1.32,
+            1.05,
             accent,
             response.hovered() || response.dragged() || response.has_focus(),
         );
-        text(
+        control_skin::centered_label(
             &painter,
-            r.center_top() + vec2(0.0, 2.0),
-            Align2::CENTER_TOP,
+            Rect::from_min_size(r.min, vec2(r.width(), 20.0)),
             &label,
             10.5,
             MUTED,
         );
-        text(
+        control_skin::centered_label(
             &painter,
-            r.center_bottom() - vec2(0.0, 5.0),
-            Align2::CENTER_BOTTOM,
+            Rect::from_min_size(r.left_bottom() - vec2(0.0, 22.0), vec2(r.width(), 22.0)),
             &display,
             11.5,
             TEXT,
         );
-        response.on_hover_text(format!(
-            "{label} · {display}
-Drag to adjust · Shift for fine control · Double-click to reset"
-        ));
+        response
+            .control_info(
+                &label,
+                "Drag to adjust. Shift-drag for fine control. Double-click to reset.",
+            )
+            .value_tip(&display);
         if value != previous {
             self.gesture();
             self.project.effects[index].controls[parameter].value = value;
         }
+        r
     }
 
     fn effect_parameter_list(&mut self, ui: &mut Ui, index: usize) {
@@ -1585,13 +1687,23 @@ Drag to adjust · Shift for fine control · Double-click to reset"
             self.floating_effect = None;
             return;
         };
-        let title = effect.name.clone();
+        let stock = crate::core_library::identify(effect);
+        let matrix = stock.is_some_and(|device| crate::matrix::kind(device.id).is_some());
+        let title = if matrix {
+            format!("{}  ·  BETA", effect.name)
+        } else {
+            effect.name.clone()
+        };
+        let count = effect.controls.len();
+        let eq = stock.is_some_and(|device| device.id == crate::core_library::eq12::KEY);
+        let columns = stock.map_or(count, |device| stock_columns(device, count));
+        let panel_width = (rack::control_strip_width(columns) + 26.0).max(345.0);
         ctx.show_viewport_immediate(
             egui::ViewportId::from_hash_of("tandem-device-controls"),
             egui::ViewportBuilder::default()
                 .with_title(&title)
-                .with_inner_size([360.0, 320.0])
-                .with_min_inner_size([275.0, 160.0]),
+                .with_inner_size([panel_width, if eq || matrix { 570.0 } else { 320.0 }])
+                .with_min_inner_size([panel_width, if eq || matrix { 365.0 } else { 222.0 }]),
             |ctx, class| {
                 if class != egui::ViewportClass::Embedded && !egui::Popup::is_any_open(ctx) {
                     self.transport_shortcuts(ctx);
@@ -1603,7 +1715,7 @@ Drag to adjust · Shift for fine control · Double-click to reset"
                             vec2(title_width, 30.0),
                             egui::Label::new(RichText::new(&title).size(18.0).strong()).truncate(),
                         )
-                        .on_hover_text(&title);
+                        .info_tip(&title);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             this.play_button(ui);
                             if transport_button(ui, TransportIcon::Stop, false, "Stop").clicked() {
@@ -1615,15 +1727,30 @@ Drag to adjust · Shift for fine control · Double-click to reset"
                     if let Some(device) =
                         crate::core_library::identify(&this.project.effects[index])
                     {
-                        caption(ui, device.family);
-                        let height = (ui.available_height() - 88.0).max(55.0);
-                        this.stock_display(ui, index, device, height);
-                        this.stock_controls(
-                            ui,
-                            index,
-                            device,
-                            if device.midi { MINT } else { AMBER },
-                        );
+                        if matrix {
+                            ui.horizontal(|ui| {
+                                caption(ui, device.family);
+                                let _ = icons::button(
+                                    ui,
+                                    icons::Icon::Info,
+                                    false,
+                                    true,
+                                    device.purpose(),
+                                );
+                            });
+                        } else {
+                            caption(ui, device.family);
+                        }
+                        if device.id == crate::core_library::eq12::KEY {
+                            this.eq_workbench(ui, index, device, true);
+                        } else {
+                            this.stock_panel(
+                                ui,
+                                index,
+                                device,
+                                if device.midi { MINT } else { AMBER },
+                            );
+                        }
                     } else {
                         this.effect_parameter_list(ui, index);
                     }
@@ -1654,32 +1781,63 @@ Drag to adjust · Shift for fine control · Double-click to reset"
         let control = &effect.controls[parameter];
         let label = control.name.clone();
         let id = control.id;
-        let mut value = control.value;
+        let automation = effect.automation.iter().find(|lane| lane.id == id);
+        let mut value = automation
+            .and_then(|lane| crate::project::envelope(&lane.points, self.beat()))
+            .map_or(control.value, f64::from);
         let before = value;
         let steps = control.steps;
         let initial = control.initial;
+        let mut clear_automation = false;
         ui.horizontal(|ui| {
             ui.add_sized(
                 vec2(81.0, 18.0),
                 egui::Label::new(RichText::new(&label).size(10.5)).truncate(),
             )
-            .on_hover_text(&label);
+            .info_tip(&label);
+            if automation.is_some() {
+                let display = stock.map_or_else(
+                    || format!("{:.0}%", value * 100.0),
+                    |device| device.format(id, value),
+                );
+                let response = ui
+                    .add(egui::Label::new(format!("{display} · Automated")).sense(Sense::click()))
+                    .control_info(
+                        &label,
+                        "This parameter follows device automation. Right-click to clear it.",
+                    )
+                    .value_tip(display);
+                response.context_menu(|ui| {
+                    if text_button(ui, "Clear automation").clicked() {
+                        clear_automation = true;
+                        ui.close();
+                    }
+                });
+                return;
+            }
             let response = parameter_fader(ui, &mut value, initial, steps, 83.0, &label);
             let display = stock.map_or_else(
                 || format!("{:.0}%", value * 100.0),
                 |device| device.format(id, value),
             );
-            response.on_hover_text(format!(
-                "{label} · {display}
-Shift-drag for fine control · Double-click to reset"
-            ));
+            response
+                .control_info(
+                    &label,
+                    "Shift-drag for fine control. Double-click to reset.",
+                )
+                .value_tip(&display);
             ui.label(
                 RichText::new(display)
                     .size(10.0)
                     .color(control_skin::palette(ui.ctx()).ink(MUTED)),
             );
         });
-        if value != before {
+        if clear_automation {
+            self.edit();
+            let effect = &mut self.project.effects[index];
+            effect.automation.retain(|lane| lane.id != id);
+            effect.controls[parameter].value = value;
+        } else if value != before {
             self.gesture();
             self.project.effects[index].controls[parameter].value = value;
         }
@@ -1687,10 +1845,11 @@ Shift-drag for fine control · Double-click to reset"
 
     fn device_output(&mut self, ui: &mut Ui, target: usize, expanded: bool, color: Color32) {
         if target == MASTER_CHANNEL {
-            rack::card(ui, "master-output", rack::Width::Standard, |ui, card| {
-                rack::title(ui, card, "Master output").on_hover_text("Stereo output");
+            rack::card(ui, "master-output", rack::Width::MasterMeter, |ui, card| {
+                rack::title(ui, card, "Master output · Loudness")
+                    .info_tip("Post-fader stereo · EBU R128");
                 let mut gain = self.project.master;
-                let strip = Rect::from_min_size(card.min + vec2(12.0, 35.0), vec2(145.0, 26.0));
+                let strip = Rect::from_min_size(card.min + vec2(12.0, 35.0), vec2(120.0, 26.0));
                 fader(
                     ui,
                     strip,
@@ -1702,17 +1861,179 @@ Shift-drag for fine control · Double-click to reset"
                 );
                 text(
                     ui.painter(),
-                    pos2(card.right() - 12.0, strip.center().y),
+                    pos2(card.left() + 187.0, strip.center().y),
                     Align2::RIGHT_CENTER,
-                    format!("{gain:.1} dB"),
+                    gain_label(gain),
                     11.5,
                     TEXT,
                 );
                 let meter = Rect::from_min_size(
                     card.min + vec2(12.0, 66.0),
-                    vec2(card.width() - 24.0, if expanded { 14.0 } else { 8.0 }),
+                    vec2(172.0, if expanded { 14.0 } else { 8.0 }),
                 );
                 self.output_meter(ui, meter, false);
+                let state = self
+                    .engine
+                    .as_ref()
+                    .map(|engine| &engine.meter.master_meter);
+                if let Some(state) = state {
+                    state.set_target(self.assistant.master_target.lufs() as f32);
+                }
+                let readings = state.map(|state| state.readings()).unwrap_or_default();
+                let formatted = |value: Option<f64>, unit: &str| match value {
+                    Some(value) if value == f64::NEG_INFINITY => format!("−∞{unit}"),
+                    Some(value) => format!("{value:.1}{unit}"),
+                    None => "—".to_owned(),
+                };
+                let target = self.assistant.master_target.lufs();
+                let peak_color = if readings.true_peak.is_some_and(|peak| peak > -1.0) {
+                    CORAL
+                } else {
+                    TEXT
+                };
+                let limiter_reduction = self.engine.as_ref().and_then(|engine| {
+                    self.project
+                        .effects
+                        .iter()
+                        .zip(&engine.device_meters)
+                        .filter_map(|(effect, meter)| {
+                            if effect.target != MASTER_CHANNEL
+                                || !effect.enabled
+                                || effect.uid != "tandem:peak-limiter"
+                            {
+                                return None;
+                            }
+                            Some(f64::from(meter.as_ref()?.levels()[1]).max(1.0e-9).log10() * -20.0)
+                        })
+                        .reduce(f64::max)
+                });
+                let short_color = match readings.short_term {
+                    Some(lufs) if lufs > target + 2.0 => CORAL,
+                    Some(lufs) if lufs < target - 2.0 => BLUE,
+                    _ => TEXT,
+                };
+                let trim = readings.integrated.map(|value| target - value);
+                let seconds = readings.seconds.floor() as u64;
+                let items = [
+                    ("Momentary", formatted(readings.momentary, " LUFS"), TEXT),
+                    (
+                        "Short term",
+                        formatted(readings.short_term, " LUFS"),
+                        short_color,
+                    ),
+                    ("Integrated", formatted(readings.integrated, " LUFS"), TEXT),
+                    (
+                        "True peak max",
+                        formatted(readings.true_peak, " dBTP"),
+                        peak_color,
+                    ),
+                    (
+                        "Max momentary",
+                        formatted(readings.maximum_momentary, " LUFS"),
+                        TEXT,
+                    ),
+                    ("Loudness range", formatted(readings.range, " LU"), TEXT),
+                    ("Target trim", formatted(trim, " dB"), TEXT),
+                    (
+                        "Measured",
+                        format!(
+                            "{:02}:{:02}:{:02}",
+                            seconds / 3600,
+                            seconds / 60 % 60,
+                            seconds % 60
+                        ),
+                        TEXT,
+                    ),
+                    (
+                        "Overs / unders",
+                        format!("{} / {}", readings.overs, readings.unders),
+                        TEXT,
+                    ),
+                    (
+                        "Phase correlation",
+                        readings
+                            .correlation
+                            .map_or_else(|| "—".into(), |value| format!("{value:+.2}")),
+                        TEXT,
+                    ),
+                    (
+                        "Mono fold-down",
+                        formatted(readings.mono_change, " dB"),
+                        TEXT,
+                    ),
+                    ("Balance R−L", formatted(readings.balance, " dB"), TEXT),
+                    (
+                        "Clipped samples",
+                        readings.clipped.to_string(),
+                        if readings.clipped > 0 { CORAL } else { TEXT },
+                    ),
+                    (
+                        "Limiter reduction",
+                        formatted(limiter_reduction, " dB"),
+                        TEXT,
+                    ),
+                    (
+                        "True peak L",
+                        formatted(readings.true_peak_channels[0], " dBTP"),
+                        TEXT,
+                    ),
+                    (
+                        "True peak R",
+                        formatted(readings.true_peak_channels[1], " dBTP"),
+                        TEXT,
+                    ),
+                ];
+                let shown = if expanded { items.len() } else { 4 };
+                for (index, (label, value, color)) in items.into_iter().take(shown).enumerate() {
+                    let x = card.left() + 210.0 + (index % 4) as f32 * 109.0;
+                    let y = card.top() + 33.0 + (index / 4) as f32 * 35.0;
+                    text(
+                        ui.painter(),
+                        pos2(x, y),
+                        Align2::LEFT_TOP,
+                        label,
+                        10.0,
+                        MUTED,
+                    );
+                    text(
+                        ui.painter(),
+                        pos2(x, y + 13.0),
+                        Align2::LEFT_TOP,
+                        value,
+                        13.0,
+                        color,
+                    );
+                }
+                if expanded {
+                    text(
+                        ui.painter(),
+                        card.min + vec2(12.0, 91.0),
+                        Align2::LEFT_TOP,
+                        format!("EBU R128 · Target {target:.0} LUFS"),
+                        10.5,
+                        MUTED,
+                    );
+                    text(
+                        ui.painter(),
+                        card.min + vec2(12.0, 108.0),
+                        Align2::LEFT_TOP,
+                        if readings.incomplete {
+                            "Meter buffer overrun · reset and replay"
+                        } else {
+                            "Short-term limits ±2 LU"
+                        },
+                        10.0,
+                        if readings.incomplete { CORAL } else { MUTED },
+                    );
+                    let reset = Rect::from_min_size(card.min + vec2(12.0, 130.0), vec2(80.0, 24.0));
+                    if ui
+                        .put(reset, centered_button(egui::Button::new("Reset meter")))
+                        .clicked()
+                        && let Some(state) = state
+                    {
+                        state.reset();
+                    }
+                }
                 if gain != self.project.master {
                     self.gesture();
                     self.project.master = gain;
@@ -1767,11 +2088,17 @@ Shift-drag for fine control · Double-click to reset"
                 ui.painter(),
                 strip.min + vec2(183.0, 18.0),
                 Align2::RIGHT_CENTER,
-                format!("{gain:.1}"),
+                gain_label(gain),
                 12.0,
                 MUTED,
             );
-            pan_dial(ui, rect(190.0, 0.0, 36.0, 36.0), id.with("pan"), &mut pan);
+            pan_dial(
+                ui,
+                rect(190.0, 0.0, 36.0, 36.0),
+                id.with("pan"),
+                &mut pan,
+                RotaryFace::Knob,
+            );
             if expanded {
                 ui.add_space(9.0);
                 let (meter_rect, _) = ui.allocate_exact_size(vec2(182.0, 8.0), Sense::hover());
@@ -1783,6 +2110,314 @@ Shift-drag for fine control · Double-click to reset"
             let track = &mut self.project.tracks[target];
             (track.gain, track.pan, track.mute, track.solo) = (gain, pan, mute, solo);
         }
+    }
+
+    fn audio_export_dialog(&mut self, ctx: &Context) {
+        let Some(mut settings) = self.audio_export else {
+            return;
+        };
+        let selected = (self.view == View::Arrangement)
+            .then(|| {
+                self.arrange_selected_span()
+                    .map(crate::arranger::Span::bounds)
+            })
+            .flatten();
+        let mut cancel = false;
+        let mut export = false;
+        let modal = egui::Modal::new(egui::Id::new("audio_export")).show(ctx, |ui| {
+            ui.set_width(465.0);
+            ui.spacing_mut().item_spacing.y = 8.0;
+            ui.heading("Export Audio");
+
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 125.0).min(500.0))
+                .show(ui, |ui| {
+            caption(ui, "SELECTION");
+            ui.separator();
+            let whole = (0.0, self.project.end());
+            let loop_bounds = (self.project.loop_start, self.project.loop_end);
+            ui.horizontal(|ui| {
+                for (label, bounds) in [
+                    ("Current selection", selected),
+                    ("Loop", Some(loop_bounds)),
+                    ("Entire arrangement", Some(whole)),
+                ] {
+                    let active = bounds.is_some_and(|(start, end)| {
+                        (start - settings.start).abs() < 1e-9
+                            && ((end - start) - settings.length).abs() < 1e-9
+                    }) && !(label == "Current selection" && self.arrange.loop_focused);
+                    if ui.add_enabled(bounds.is_some(), centered_button(egui::Button::new(label).selected(active))).clicked()
+                        && let Some((start, end)) = bounds
+                    {
+                        settings.start = start;
+                        settings.length = end - start;
+                    }
+                }
+            });
+            egui::Grid::new("export-selection").num_columns(2).min_col_width(145.0).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
+                ui.label("Rendered track");
+                egui::ComboBox::from_id_salt("export_track")
+                    .width(270.0)
+                    .selected_text(if self.export_options.stems {
+                        "All tracks (stems)"
+                    } else {
+                        settings.track.and_then(|track| self.project.tracks.get(track))
+                            .map_or("Master", |track| track.name.as_str())
+                    })
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(!self.export_options.stems && settings.track.is_none(), "Master").clicked() {
+                            settings.track = None;
+                            self.export_options.stems = false;
+                        }
+                        if ui.selectable_label(self.export_options.stems, "All tracks (stems)").clicked() {
+                            settings.track = None;
+                            self.export_options.stems = true;
+                        }
+                        for (index, track) in self.project.tracks.iter().enumerate() {
+                            if ui.selectable_label(!self.export_options.stems && settings.track == Some(index), format!("{}  {}", index + 1, track.name)).clicked() {
+                                settings.track = Some(index);
+                                self.export_options.stems = false;
+                            }
+                        }
+                    });
+                ui.end_row();
+                ui.label("Render start");
+                let mut start = settings.start + 1.0;
+                if ui.add_sized(vec2(135.0, CONTROL_HEIGHT), egui::DragValue::new(&mut start)
+                    .range(1.0..=MAX_BEAT + 1.0 - crate::project::MIN_BEATS)
+                    .max_decimals(5).speed(0.25).suffix(" beat"))
+                    .info_tip("Beat 1 is the start of the Arrangement").changed()
+                {
+                    settings.start = start - 1.0;
+                    settings.length = settings.length.min(MAX_BEAT - settings.start);
+                }
+                ui.end_row();
+                ui.label("Render length");
+                ui.add_sized(vec2(135.0, CONTROL_HEIGHT), egui::DragValue::new(&mut settings.length)
+                    .range(crate::project::MIN_BEATS..=MAX_BEAT - settings.start)
+                    .max_decimals(5).speed(0.25).suffix(" beats"));
+                ui.end_row();
+            });
+
+            ui.add_space(6.0);
+            caption(ui, "RENDERING");
+            ui.separator();
+            egui::Grid::new("export-rendering").num_columns(2).min_col_width(145.0).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
+                use crate::engine::RenderMode;
+                ui.label("Render mode");
+                let mode = &mut self.export_options.mode;
+                egui::ComboBox::from_id_salt("render-mode").width(190.0)
+                    .selected_text(match mode {
+                        RenderMode::Automatic => "Automatic",
+                        RenderMode::Full => "Full Render",
+                        RenderMode::RealTime => "Real-Time",
+                    }).show_ui(ui, |ui| {
+                        ui.selectable_value(mode, RenderMode::Automatic, "Automatic");
+                        ui.selectable_value(mode, RenderMode::Full, "Full Render");
+                        ui.selectable_value(mode, RenderMode::RealTime, "Real-Time");
+                    }).response.control_info("Render Mode", "Automatic can reuse a matching render at the same quality. Full Render starts fresh. Real-Time runs at playback speed.");
+                ui.end_row();
+                if settings.track.is_some() || self.export_options.stems {
+                    ui.label("Master processing");
+                    ui.checkbox(&mut settings.include_master, "Include effects and fader");
+                    ui.end_row();
+                }
+            });
+
+            ui.add_space(6.0);
+            caption(ui, "AUDIO FILE");
+            ui.separator();
+            egui::Grid::new("export-format-settings").num_columns(2).min_col_width(145.0).spacing(vec2(12.0, 8.0)).show(ui, |ui| {
+                ui.label("File type");
+                egui::ComboBox::from_id_salt("export-format").width(190.0)
+                    .selected_text(if self.export_options.flac { "FLAC" } else { "WAV" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.export_options.flac, false, "WAV");
+                        ui.selectable_value(&mut self.export_options.flac, true, "FLAC");
+                    });
+                ui.end_row();
+                ui.label("Sample rate");
+                let rate_label = |rate: u32| format!("{} kHz", rate as f32 / 1000.0);
+                egui::ComboBox::from_id_salt("export-rate").width(190.0)
+                    .selected_text(rate_label(self.export_options.rate)).show_ui(ui, |ui| {
+                        for rate in crate::engine::EXPORT_RATES {
+                            ui.selectable_value(&mut self.export_options.rate, rate, rate_label(rate));
+                        }
+                    });
+                ui.end_row();
+                if self.export_options.flac && self.export_options.bits == 32 {
+                    self.export_options.bits = 24;
+                }
+                ui.label("Bit depth");
+                egui::ComboBox::from_id_salt("export-bit-depth").width(190.0)
+                    .selected_text(match self.export_options.bits {
+                        32 => "32-bit float",
+                        16 => "16-bit PCM",
+                        _ => "24-bit PCM",
+                    }).show_ui(ui, |ui| {
+                        for (bits, label) in [(16, "16-bit PCM"), (24, "24-bit PCM"), (32, "32-bit float")] {
+                            if !self.export_options.flac || bits != 32 {
+                                ui.selectable_value(&mut self.export_options.bits, bits, label);
+                            }
+                        }
+                    });
+                ui.end_row();
+                ui.label("Dither");
+                ui.add_enabled_ui(self.export_options.bits != 32, |ui| {
+                    ui.checkbox(&mut self.export_options.dither, "Triangular")
+                        .control_info("Dither", "Adds triangular dither before integer quantization.");
+                });
+                ui.end_row();
+            });
+                });
+            ui.separator();
+            ui.horizontal(|ui| {
+                caption(ui, &format!("Stereo · {:.2} s", settings.length * 60.0 / self.project.tempo));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    export = ui.add_enabled(settings.valid(&self.project), centered_button(egui::Button::new("Export…").min_size(vec2(92.0, 28.0)))).clicked();
+                    cancel = text_button(ui, "Cancel").clicked();
+                });
+            });
+        });
+        if cancel || modal.should_close() {
+            self.audio_export = None;
+        } else {
+            self.audio_export = Some(settings);
+            if export {
+                self.export_audio_file(settings);
+            }
+        }
+    }
+
+    fn render_progress(&self, ctx: &Context) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let Some((job, started)) = &self.render_job else {
+            return;
+        };
+        let elapsed = started.elapsed().as_secs_f32();
+        if elapsed < 0.3 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        let total = job.total.load(Relaxed);
+        let fraction = if total == 0 {
+            0.0
+        } else {
+            job.frames.load(Relaxed) as f32 / total as f32
+        };
+        let outputs = job.total_outputs.load(Relaxed);
+        let fraction = if outputs > 0 {
+            ((job.completed_outputs.load(Relaxed) as f32 + fraction) / outputs as f32).min(1.0)
+        } else {
+            fraction
+        };
+        egui::Window::new("Rendering Audio")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .desired_width(280.0)
+                        .show_percentage(),
+                );
+                let remaining = if (0.01..1.0).contains(&fraction) {
+                    format!(" · {:.1} s remaining", elapsed * (1.0 / fraction - 1.0))
+                } else {
+                    String::new()
+                };
+                ui.label(format!("{elapsed:.1} s elapsed{remaining}"));
+                if job.cached.load(Relaxed) {
+                    ui.label("Reading cached audio");
+                }
+                if ui
+                    .add_enabled(!job.cancel.load(Relaxed), egui::Button::new("Cancel"))
+                    .clicked()
+                {
+                    job.cancel.store(true, Relaxed);
+                }
+            });
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    fn bounce_window(&mut self, ctx: &Context) {
+        let Some(mut options) = self.bounce_dialog.take() else {
+            return;
+        };
+        let mut start = false;
+        let mut dismiss = false;
+        let modal = egui::Modal::new(egui::Id::new("bounce-in-place")).show(ctx, |ui| {
+            ui.set_min_width(295.0);
+            ui.heading("Bounce in Place");
+            Self::bounce_controls(ui, &mut options);
+            ui.horizontal(|ui| {
+                start = text_button(ui, "Bounce").clicked();
+                dismiss = text_button(ui, "Cancel").clicked();
+            });
+        });
+        if start {
+            self.start_bounce(options);
+        } else if !dismiss && !modal.should_close() {
+            self.bounce_dialog = Some(options);
+        }
+    }
+
+    fn bounce_controls(ui: &mut Ui, options: &mut crate::engine::BounceOptions) {
+        use crate::engine::{BounceScope, BounceTail};
+        ui.horizontal(|ui| {
+            ui.label("Processing");
+            egui::ComboBox::from_id_salt("bounce-scope").selected_text(match options.scope {
+                BounceScope::Instrument => "Instrument / clip only",
+                BounceScope::PreFader => "Pre-Fader",
+                BounceScope::PostFader => "Post-Fader",
+                BounceScope::Custom(_) => "Custom",
+            }).show_ui(ui, |ui| {
+                ui.selectable_value(&mut options.scope, BounceScope::Instrument, "Instrument / clip only");
+                ui.selectable_value(&mut options.scope, BounceScope::PreFader, "Pre-Fader");
+                ui.selectable_value(&mut options.scope, BounceScope::PostFader, "Post-Fader");
+                if ui.selectable_label(matches!(options.scope, BounceScope::Custom(_)), "Custom").clicked() {
+                    options.scope = BounceScope::Custom(1);
+                }
+            }).response.control_info("Processing", "Sets which track processing is committed to audio. Any downstream devices are carried to the bounced track.");
+            if let BounceScope::Custom(count) = &mut options.scope {
+                ui.add(egui::DragValue::new(count).range(0..=64).suffix(" inserts"));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Effect tails");
+            egui::ComboBox::from_id_salt("bounce-tail").selected_text(match options.tail {
+                BounceTail::None => "None", BounceTail::Automatic => "Automatic", BounceTail::Fixed(_) => "Fixed duration",
+            }).show_ui(ui, |ui| {
+                ui.selectable_value(&mut options.tail, BounceTail::None, "None");
+                ui.selectable_value(&mut options.tail, BounceTail::Automatic, "Automatic");
+                if ui.selectable_label(matches!(options.tail, BounceTail::Fixed(_)), "Fixed duration").clicked() {
+                    options.tail = BounceTail::Fixed(2);
+                }
+            }).response.control_info("Effect Tails", "Keeps reverbs and echoes after the selection. Automatic keeps audible decay up to the configured limit. Fixed duration keeps the selected time.");
+            if let BounceTail::Fixed(seconds) = &mut options.tail {
+                ui.add(egui::DragValue::new(seconds).range(1..=60).suffix(" s"));
+            }
+            if options.tail == BounceTail::Automatic {
+                ui.add(egui::DragValue::new(&mut options.automatic_tail_limit).range(1..=60).suffix(" s max"))
+                    .control_info("Automatic Tail Limit", "Caps how far the renderer searches for decay, including delayed echoes after silence.");
+            }
+        });
+        ui.checkbox(&mut options.disable_source, "Switch to bounce when the whole track is selected")
+            .control_info("Destination", "Every bounce goes to an adjacent audio track. A full-track bounce can mute its source. Partial bounces start muted to avoid doubling unbounced material.");
+        ui.checkbox(&mut options.automation, "Include applicable automation")
+            .control_info(
+                "Automation",
+                "Includes automation for the devices and mixer stages being committed.",
+            );
+        ui.checkbox(&mut options.normalize, "Normalize")
+            .control_info(
+                "Normalize",
+                "Scales the rendered peak to full level. Leave disabled to preserve gain staging.",
+            );
+        ui.checkbox(&mut options.reuse_cache, "Reuse rendered audio")
+            .control_info(
+                "Reuse Rendered Audio",
+                "Reuses a matching native render when the global rendering cache is enabled.",
+            );
     }
 
     fn show_shortcuts(&mut self, ctx: &Context) {
@@ -1804,6 +2439,14 @@ Shift-drag for fine control · Double-click to reset"
                     .max_height(470.0)
                     .show(ui, |ui| {
                         for (group, items) in [
+                            (
+                                "File",
+                                &[
+                                    ("Ctrl+S", "Save project"),
+                                    ("Ctrl+Shift+S", "Save project as"),
+                                    ("Ctrl+Shift+R", "Export audio"),
+                                ][..],
+                            ),
                             (
                                 "Transport",
                                 &[
@@ -1839,7 +2482,15 @@ Shift-drag for fine control · Double-click to reset"
                                 &[
                                     ("Ctrl+E", "Split clip or range"),
                                     ("Ctrl+J", "Consolidate"),
+                                    ("Ctrl+Shift+J", "Bounce in Place"),
+                                    ("Ctrl+Alt+J", "Quick Bounce in Place"),
                                     ("Ctrl+L", "Loop selection"),
+                                    ("Ctrl+Shift+L", "Select loop material"),
+                                    ("← / →", "Nudge focused loop by the grid"),
+                                    ("↑ / ↓", "Move focused loop by its length"),
+                                    ("Ctrl+← / →", "Shorten / lengthen focused loop by the grid"),
+                                    ("Ctrl+↑ / ↓", "Halve / double focused loop length"),
+                                    ("Ctrl+F10 / F11", "Set loop start / end at the edit cursor"),
                                     ("Ctrl+I", "Insert silence"),
                                     ("Ctrl+Shift+D", "Duplicate time"),
                                     ("Ctrl+Shift+Delete", "Delete time"),
@@ -1924,7 +2575,7 @@ Shift-drag for fine control · Double-click to reset"
             ("Delete    Del", 4),
             ("Loop Selection    Ctrl+L", 5),
         ] {
-            if ui.button(label).clicked() {
+            if text_button(ui, label).clicked() {
                 match action {
                     0 => self.arrange_system_copy(ui.ctx(), true),
                     1 => self.arrange_system_copy(ui.ctx(), false),
@@ -1936,13 +2587,42 @@ Shift-drag for fine control · Double-click to reset"
                 ui.close();
             }
         }
+        if text_button(ui, "Select Loop Material    Ctrl+Shift+L").clicked() {
+            self.select_loop_material();
+            ui.close();
+        }
         ui.separator();
-        if ui.button("Consolidate    Ctrl+J").clicked() {
+        if text_button(ui, "Consolidate    Ctrl+J").clicked() {
             self.arrange_consolidate();
             ui.close();
         }
+        if text_button(ui, "Bounce in Place…    Ctrl+Shift+J").clicked() {
+            self.open_bounce(false);
+            ui.close();
+        }
+        if text_button(ui, "Quick Bounce in Place    Ctrl+Alt+J").clicked() {
+            self.open_bounce(true);
+            ui.close();
+        }
+        if text_button(ui, "Bounce to New Track").clicked() {
+            self.start_bounce(crate::engine::BounceOptions {
+                disable_source: false,
+                ..self.render_preferences.bounce
+            });
+            ui.close();
+        }
+        if self
+            .project
+            .bounces
+            .iter()
+            .any(|origin| origin.rendered == self.track)
+            && text_button(ui, "Restore Bounce Source").clicked()
+        {
+            self.restore_bounce();
+            ui.close();
+        }
         ui.menu_button("Time edits", |ui| {
-            if ui.button("Insert Silence    Ctrl+I").clicked() {
+            if text_button(ui, "Insert Silence    Ctrl+I").clicked() {
                 let beats = self.arrange_selected_span().map_or(4.0, |span| {
                     let (a, b) = span.bounds();
                     b - a
@@ -1950,11 +2630,11 @@ Shift-drag for fine control · Double-click to reset"
                 self.arrange.silence = Some(beats);
                 ui.close();
             }
-            if ui.button("Duplicate Time    Ctrl+Shift+D").clicked() {
+            if text_button(ui, "Duplicate Time    Ctrl+Shift+D").clicked() {
                 self.arrange_ripple(Ripple::Duplicate, None);
                 ui.close();
             }
-            if ui.button("Delete Time    Ctrl+Shift+Del").clicked() {
+            if text_button(ui, "Delete Time    Ctrl+Shift+Del").clicked() {
                 self.arrange_ripple(Ripple::Delete, None);
                 ui.close();
             }
@@ -1970,12 +2650,12 @@ Shift-drag for fine control · Double-click to reset"
                     ("Save", 2),
                     ("Save As…", 3),
                     ("Import Audio or MIDI…", 4),
-                    ("Export Arrangement WAV…", 5),
+                    ("Export Audio…    Ctrl+Shift+R", 5),
                     ("Open Pasaj Demo", 6),
                     ("Export Selected MIDI Clip…", 7),
                     ("Preferences…", 8),
                 ] {
-                    if ui.button(name).clicked() {
+                    if text_button(ui, name).clicked() {
                         ui.close();
                         match action {
                             0 => self.new_project(false),
@@ -1992,11 +2672,11 @@ Shift-drag for fine control · Double-click to reset"
                 }
             });
             ui.menu_button("Edit", |ui| {
-                if ui.button("Undo").clicked() {
+                if text_button(ui, "Undo").clicked() {
                     self.undo(false);
                     ui.close();
                 }
-                if ui.button("Redo").clicked() {
+                if text_button(ui, "Redo").clicked() {
                     self.undo(true);
                     ui.close();
                 }
@@ -2004,18 +2684,18 @@ Shift-drag for fine control · Double-click to reset"
                 if self.view == View::Arrangement {
                     self.arrange_edit_menu(ui);
                 } else {
-                    if ui.button("Duplicate clip").clicked() {
+                    if text_button(ui, "Duplicate clip").clicked() {
                         self.duplicate_clip();
                         ui.close();
                     }
-                    if ui.button("Delete clip").clicked() {
+                    if text_button(ui, "Delete clip").clicked() {
                         self.delete_clip();
                         ui.close();
                     }
                 }
             });
             ui.menu_button("View", |ui| {
-                if ui.button("Show/Hide Bottom Panel    Ctrl+Alt+L").clicked() {
+                if text_button(ui, "Show/Hide Bottom Panel    Ctrl+Alt+L").clicked() {
                     self.toggle_detail_workspace();
                     ui.close();
                 }
@@ -2055,7 +2735,7 @@ Shift-drag for fine control · Double-click to reset"
                 }
             });
             ui.menu_button("Help", |ui| {
-                if ui.button("Keyboard shortcuts").clicked() {
+                if text_button(ui, "Keyboard shortcuts").clicked() {
                     self.shortcut_open = true;
                     ui.close();
                 }
@@ -2113,8 +2793,11 @@ Shift-drag for fine control · Double-click to reset"
                 }
             }
             if ui
-                .add_enabled(!self.is_recording(), egui::Button::new("Tap").small())
-                .on_hover_text("Tap tempo. Tap four times in rhythm.")
+                .add_enabled(
+                    !self.is_recording(),
+                    centered_button(egui::Button::new("Tap").small()),
+                )
+                .info_tip("Tap tempo. Tap four times in rhythm.")
                 .clicked()
             {
                 let now = ui.input(|input| input.time);
@@ -2154,8 +2837,8 @@ Shift-drag for fine control · Double-click to reset"
                 .find(|(step, _)| *step == self.launch_quantization)
                 .map_or("1 bar", |(_, name)| *name);
             let quantize = ui
-                .add(egui::Button::new(label).small())
-                .on_hover_text("Launch quantization for clips, scenes, and locators");
+                .add(centered_button(egui::Button::new(label).small()))
+                .info_tip("Launch quantization for clips, scenes, and locators");
             egui::Popup::menu(&quantize).show(|ui| {
                 for (beats, name) in choices {
                     if ui
@@ -2174,12 +2857,12 @@ Shift-drag for fine control · Double-click to reset"
             });
             self.key_control(ui, available >= 1080.0);
             if ui
-                .add(
+                .add(centered_button(
                     egui::Button::new("AI")
                         .small()
                         .selected(self.assistant.visible),
-                )
-                .on_hover_text("Project assistant · Ctrl+Alt+A")
+                ))
+                .info_tip("Project assistant · Ctrl+Alt+A")
                 .clicked()
             {
                 self.assistant.visible = !self.assistant.visible;
@@ -2191,17 +2874,20 @@ Shift-drag for fine control · Double-click to reset"
             };
             let button_run = buttons * (TRANSPORT_BUTTON_WIDTH + ui.spacing().item_spacing.x);
             let occupied = ui.next_widget_position().x - ui.max_rect().left();
-            let meter_reserve = if available >= 960.0 { 143.0 } else { 46.0 };
+            let meter_width = if available >= 960.0 { 77.0 } else { 35.0 };
+            let meter_group = 130.0 + meter_width;
             let ideal = if self.view == View::Arrangement {
                 ARRANGEMENT_COUNTER_WIDTH
             } else {
                 SESSION_COUNTER_WIDTH
             };
-            let visor = (available - occupied - button_run - meter_reserve - 15.0)
+            let visor = (available - occupied - button_run - meter_group - 15.0)
                 .clamp(224.0_f32.min(ideal), ideal);
             let run_width = button_run + visor;
             let middle = ui.max_rect().left() + available * 0.5;
-            let leading = (middle - run_width * 0.5 - ui.next_widget_position().x).max(6.0);
+            let leading = (middle - run_width * 0.5 - ui.next_widget_position().x)
+                .min(available - occupied - run_width - meter_group)
+                .max(6.0);
             ui.add_space(leading);
             ui.allocate_ui_with_layout(
                 vec2(run_width, COUNTER_HEIGHT),
@@ -2209,34 +2895,57 @@ Shift-drag for fine control · Double-click to reset"
                 |ui| self.transport_controls(ui, visor),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().interact_size.y = 24.0;
-                let (r, _) = ui.allocate_exact_size(
-                    vec2(if available >= 960.0 { 77.0 } else { 34.0 }, 8.0),
-                    Sense::hover(),
+                let cpu = self.engine.as_ref().map(|engine| engine.meter.cpu_load());
+                let cpu_label = cpu.map_or_else(
+                    || "CPU —".into(),
+                    |value| format!("CPU {:.0}%", value * 100.0),
                 );
-                self.output_meter(ui, r, false);
-                if self.output_clipped() {
-                    let (rect, _) = ui.allocate_exact_size(vec2(31.0, 18.0), Sense::hover());
-                    if mix_switch(
-                        ui,
-                        rect,
-                        ui.id().with("clip-latch"),
-                        "Clip",
-                        true,
-                        CORAL,
-                        "Master clipped · click to reset",
-                    ) {
-                        self.clear_output_clip();
-                    }
-                } else if available > 1020.0 {
-                    caption(ui, "OUTPUT");
-                }
+                ui.allocate_ui_with_layout(
+                    vec2(meter_group, COUNTER_HEIGHT),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let label = |ui: &mut Ui, width: f32, value: &str, ink| {
+                            let (rect, response) =
+                                ui.allocate_exact_size(vec2(width, 22.0), Sense::hover());
+                            text(
+                                ui.painter(),
+                                rect.right_center(),
+                                Align2::RIGHT_CENTER,
+                                value,
+                                12.0,
+                                ink,
+                            );
+                            response
+                        };
+                        label(
+                            ui,
+                            61.0,
+                            &cpu_label,
+                            if cpu.is_some_and(|load| load >= 0.9) {
+                                CORAL
+                            } else {
+                                MUTED
+                            },
+                        )
+                        .control_info(
+                            "CPU",
+                            "Measures how much of the audio buffer time the callback uses.",
+                        )
+                        .value_tip(&cpu_label);
+                        let clipped = self.output_clipped();
+                        label(ui, 51.0, "OUTPUT", if clipped { CORAL } else { MUTED });
+                        let (meter, _) =
+                            ui.allocate_exact_size(vec2(meter_width, 10.0), Sense::hover());
+                        self.output_meter(ui, meter, false);
+                    },
+                );
                 let overridden = self.engine.as_ref().is_some_and(|engine| {
                     (0..self.project.tracks.len()).any(|i| engine.meter.slot(i).0 != -2)
                 });
                 if overridden
                     && compact(ui, "Resume Arrangement", true)
-                        .on_hover_text("Release Session clip overrides")
+                        .info_tip("Release Session clip overrides")
                         .clicked()
                 {
                     self.command(Command::Arrangement);
@@ -2452,7 +3161,11 @@ Shift-drag for fine control · Double-click to reset"
                 .range(40.0..=240.0)
                 .fixed_decimals(1),
         );
-        if response.on_hover_text("Project tempo").changed() {
+        if response
+            .control_info("Tempo", "Sets the project tempo in beats per minute.")
+            .value_tip(format!("{tempo:.1} BPM"))
+            .changed()
+        {
             self.gesture();
             self.project.set_tempo(tempo);
         }
@@ -2529,10 +3242,9 @@ Shift-drag for fine control · Double-click to reset"
                 fixed_ink,
             );
         }
-        let response = response.on_hover_text(format!(
-            "{cursor}\n{grid}\nWaveform zoom \u{00d7}{:.1}",
-            self.arrange.waveform_gain
-        ));
+        let response = response
+            .control_info("Edit Cursor and Grid", "Shows the current edit position and grid. Click to configure snapping and waveform zoom.")
+            .value_tip(format!("{cursor}\n{grid}\n×{:.1}", self.arrange.waveform_gain));
         egui::Popup::menu(&response).show(|ui| {
             ui.label(&cursor);
             ui.label(&grid);
@@ -2579,6 +3291,12 @@ Shift resumes · Ctrl plays from the cue",
             .map_or([0.0; 2], |e| e.meter.master_stereo())
     }
 
+    fn track_stereo(&self, track: usize) -> [f32; 2] {
+        self.engine
+            .as_ref()
+            .map_or([0.0; 2], |engine| engine.meter.track_stereo(track))
+    }
+
     fn stereo_rms(&self, track: usize) -> [f32; 2] {
         self.engine
             .as_ref()
@@ -2598,7 +3316,7 @@ Shift resumes · Ctrl plays from the cue",
         self.meter_hold = MeterHold::default();
     }
 
-    fn output_meter(&mut self, ui: &Ui, rect: Rect, vertical: bool) {
+    fn output_meter(&mut self, ui: &Ui, rect: Rect, vertical: bool) -> Response {
         let levels = self.master_stereo();
         stereo_strips(ui.painter(), rect, levels, &self.meter_hold, vertical);
         let clipped = self.output_clipped();
@@ -2617,22 +3335,29 @@ Shift resumes · Ctrl plays from the cue",
             Sense::click(),
         );
         let rms = self.stereo_rms(MASTER_CHANNEL);
-        if response
-            .on_hover_text(format!(
-                "Master stereo output (dBFS)\nPeak  L {}  R {}\nRMS   L {}  R {}\nClick to reset peak and clip indicators",
+        let response = response
+            .control_info(
+                "Master Output",
+                "Shows post-fader peak and RMS in dBFS. Click to reset peak and clip indicators.",
+            )
+            .value_tip(format!(
+                "Peak  L {}  R {}\nRMS   L {}  R {}",
                 dbfs_readout(levels[0]),
                 dbfs_readout(levels[1]),
                 dbfs_readout(rms[0]),
                 dbfs_readout(rms[1]),
-            ))
-            .clicked()
-        {
+            ));
+        if response.clicked() {
             self.clear_output_clip();
         }
+        response
     }
 
     fn select_master_channel(&mut self, response: Response) {
-        let response = response.on_hover_text("Select Master. Double-click to open its devices");
+        let response = response.control_info(
+            "Master",
+            "Selects the Master channel. Double-click to open its devices.",
+        );
         if response.clicked() {
             self.select_master();
         }
@@ -2642,6 +3367,7 @@ Shift resumes · Ctrl plays from the cue",
     }
 
     fn select_master(&mut self) {
+        self.arrange.loop_focused = false;
         self.device_master = true;
         self.selection = None;
         self.arrange.range = None;
@@ -2677,6 +3403,12 @@ Shift resumes · Ctrl plays from the cue",
         left.spacing_mut().interact_size.y = 23.0;
         {
             let ui = &mut left;
+            if compact(ui, "Info", info::is_open(ui.ctx()))
+                .info_tip("Info View · Shows what the control under the pointer does.")
+                .clicked()
+            {
+                info::toggle(ui.ctx());
+            }
             let disconnected = self.engine.as_ref().is_none_or(|e| e.meter.failed());
             mono(
                 ui,
@@ -2695,7 +3427,7 @@ Shift resumes · Ctrl plays from the cue",
             } else if let Some(e) = &self.engine {
                 let label = format!("{:.1} kHz", f64::from(e.rate) / 1000.0);
                 let hint = format!("{} · Open audio preferences", e.device);
-                if compact(ui, &label, false).on_hover_text(hint).clicked() {
+                if compact(ui, &label, false).info_tip(hint).clicked() {
                     self.open_preferences();
                 }
             }
@@ -2716,7 +3448,7 @@ Shift resumes · Ctrl plays from the cue",
                         .halign(Align::Center)
                         .truncate(),
                 )
-                .on_hover_text(&self.status);
+                .info_tip(&self.status);
         }
         let mut right = ui.new_child(
             egui::UiBuilder::new()
@@ -2755,10 +3487,7 @@ Shift resumes · Ctrl plays from the cue",
                 ],
                 Stroke::new(1.5_f32, control_skin::palette(ui.ctx()).ink(TEXT)),
             ));
-            if toggle
-                .on_hover_text(format!("{hint}\nCtrl+Alt+L"))
-                .clicked()
-            {
+            if toggle.info_tip(format!("{hint}\nCtrl+Alt+L")).clicked() {
                 self.toggle_detail_workspace();
             }
             let devices = icons::button(
@@ -2785,9 +3514,9 @@ Shift resumes · Ctrl plays from the cue",
             let edit = ui
                 .add_sized(
                     vec2(124.0, CONTROL_HEIGHT),
-                    egui::Button::new(&name).truncate().selected(self.editor),
+                    centered_button(egui::Button::new(&name).truncate().selected(self.editor)),
                 )
-                .on_hover_text(format!("{clip_label} · {name} · Alt-click to stack"));
+                .info_tip(format!("{clip_label} · {name} · Alt-click to stack"));
             self.detail_toggle(ui, edit, DetailPane::Clip, self.editor);
             if let Some(clip) = selection.and_then(|s| self.clip(s)) {
                 let (overview, response) =
@@ -2802,7 +3531,7 @@ Shift resumes · Ctrl plays from the cue",
                     1.0,
                 );
                 if response
-                    .on_hover_text("Open the selected clip editor")
+                    .info_tip("Open the selected clip editor")
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
@@ -2825,7 +3554,7 @@ impl Workstation {
             self.gesture();
             self.project.tracks[index].name = name;
         }
-        if self.is_input_track(index) && ui.button("Audio Input…").clicked() {
+        if self.is_input_track(index) && text_button(ui, "Audio Input…").clicked() {
             self.track = index;
             self.device_master = false;
             self.show_detail(DetailPane::Devices, false);
@@ -2837,7 +3566,7 @@ impl Workstation {
             self.add_track(instrument);
         }
         ui.separator();
-        if ui.button("Delete track").clicked() {
+        if text_button(ui, "Delete track").clicked() {
             self.remove_pending = Some(index);
             ui.close();
         }
@@ -2847,7 +3576,7 @@ impl Workstation {
         if self
             .clip(selection)
             .is_some_and(|clip| matches!(clip.source, Source::Midi(_)))
-            && ui.button("Export MIDI clip…").clicked()
+            && text_button(ui, "Export MIDI clip…").clicked()
         {
             self.export_midi(selection);
             ui.close();
@@ -2856,14 +3585,16 @@ impl Workstation {
             .clip(selection)
             .is_some_and(|clip| matches!(clip.source, Source::Audio { .. }))
         {
-            if self.view == View::Arrangement && ui.button("Fade from time selection").clicked() {
+            if self.view == View::Arrangement
+                && text_button(ui, "Fade from time selection").clicked()
+            {
                 self.arrange_fades_from_selection();
                 ui.close();
             }
             if self
                 .clip(selection)
                 .is_some_and(|clip| clip.fade_in > 0.0 || clip.fade_out > 0.0)
-                && ui.button("Remove clip fades").clicked()
+                && text_button(ui, "Remove clip fades").clicked()
             {
                 self.edit();
                 if let Some(clip) = self.clip_mut(selection) {
@@ -2882,16 +3613,16 @@ impl Workstation {
         } else {
             "Copy to Arrangement playhead"
         };
-        if ui.button(copy).clicked() {
+        if text_button(ui, copy).clicked() {
             self.transfer(selection);
             ui.close();
         }
-        if ui.button("Duplicate clip").clicked() {
+        if text_button(ui, "Duplicate clip").clicked() {
             self.select(selection);
             self.duplicate_clip();
             ui.close();
         }
-        if ui.button("Delete clip").clicked() {
+        if text_button(ui, "Delete clip").clicked() {
             self.select(selection);
             self.delete_clip();
             ui.close();
@@ -2904,7 +3635,6 @@ impl Workstation {
         let mixer_height_id = egui::Id::new("session-mixer-height");
         let layout = SessionLayout::new(
             surface,
-            self.project.tracks.len(),
             self.project.scenes.len(),
             ui.ctx().data(|data| data.get_temp::<f32>(mixer_height_id)),
         );
@@ -2919,19 +3649,14 @@ impl Workstation {
                 });
         }
         painter.rect_filled(
-            Rect::from_min_max(pos2(surface.left(), layout.stop_y - 5.0), surface.max),
+            Rect::from_min_max(pos2(surface.left(), layout.stop_y), surface.max),
             0,
             control_skin::palette(ui.ctx()).panel,
-        );
-        painter.hline(
-            surface.x_range(),
-            layout.stop_y - 5.0,
-            Stroke::new(1.0_f32, EDGE),
         );
 
         let clip_region = Rect::from_min_max(
             pos2(surface.left(), layout.clip_top),
-            pos2(layout.scenes.right(), layout.stop_y - 2.0),
+            pos2(layout.master.right(), layout.stop_y - 2.0),
         );
         if let Some(position) = ui.input(|i| i.pointer.hover_pos())
             && clip_region.contains(position)
@@ -2957,26 +3682,21 @@ impl Workstation {
                 .max_rect(layout.tracks),
         );
         tracks.set_clip_rect(layout.tracks.intersect(ui.clip_rect()));
-        let overflow =
-            layout.column * self.project.tracks.len() as f32 > layout.tracks.width() + 0.5;
+        tracks.spacing_mut().scroll = egui::style::ScrollStyle {
+            bar_width: 6.0,
+            floating_width: 3.0,
+            ..egui::style::ScrollStyle::floating()
+        };
         let mut channel_edges = Vec::with_capacity(self.project.tracks.len());
         egui::ScrollArea::horizontal()
             .id_salt("session-track-scroll")
-            .scroll_bar_visibility(if overflow {
-                egui::scroll_area::ScrollBarVisibility::AlwaysVisible
-            } else {
-                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-            })
             .auto_shrink([false, false])
             .show(&mut tracks, |ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.horizontal_top(|ui| {
                     for t in 0..self.project.tracks.len() {
                         let (rect, _) = ui.allocate_exact_size(
-                            vec2(
-                                layout.column,
-                                layout.tracks.height() - layout.scroll_reserve,
-                            ),
+                            vec2(layout.column, layout.tracks.height()),
                             Sense::hover(),
                         );
                         self.session_track(ui, t, rect, &layout, offset);
@@ -2984,17 +3704,16 @@ impl Workstation {
                     }
                 });
             });
-        self.session_scenes(ui, &layout, offset);
-        self.session_master(ui, &layout);
+        self.session_master(ui, &layout, offset);
         resize_vertical_section(
             ui,
             mixer_height_id,
             Rect::from_min_max(
-                pos2(surface.left(), layout.mixer_top - 7.0),
-                pos2(surface.right(), layout.mixer_top),
+                pos2(surface.left(), layout.mixer_top - SESSION_MIX_RESIZE_HEIGHT),
+                pos2(layout.tracks.right(), layout.mixer_top),
             ),
             layout.mixer_height,
-            SessionLayout::mixer_limits(surface, layout.scroll_reserve),
+            SessionLayout::mixer_limits(surface),
             "Drag to resize the mixer. Double-click to reset.",
         );
         layout.paint_row_dividers(&painter, offset);
@@ -3008,36 +3727,23 @@ impl Workstation {
         if layout.max_scroll > 0.0 {
             self.session_scene_scrollbar(ui, &layout);
         }
-        for (left, right) in [
-            (layout.tracks.right(), layout.scenes.left()),
-            (layout.scenes.right(), layout.master.left()),
-        ] {
-            painter.rect_filled(
-                Rect::from_min_max(pos2(left, surface.top()), pos2(right, surface.bottom())),
-                0,
-                control_skin::palette(ui.ctx()).divider(),
-            );
-        }
+        painter.rect_filled(
+            Rect::from_min_max(
+                pos2(layout.tracks.right(), surface.top()),
+                pos2(layout.master.left(), surface.bottom()),
+            ),
+            0,
+            control_skin::palette(ui.ctx()).divider(),
+        );
     }
 
     fn session_scenes(&mut self, ui: &mut Ui, layout: &SessionLayout, offset: f32) {
-        let panel = layout.scenes;
+        let panel = layout.master;
         let p = ui.painter();
         let palette = control_skin::palette(ui.ctx());
-        p.rect_filled(panel, 0, control_skin::palette(ui.ctx()).panel);
-        p.vline(panel.left(), panel.y_range(), Stroke::new(1.0_f32, LINE));
-        let header = layout.header(panel);
-        p.rect_filled(header, 0, palette.shell);
-        text(
-            p,
-            header.left_center() + vec2(10.0, 0.0),
-            Align2::LEFT_CENTER,
-            "Scenes",
-            12.5,
-            TEXT,
-        );
         let slot_window = layout.slot_window(panel);
         p.rect_filled(slot_window, 0, palette.canvas);
+        let number_inset = if layout.max_scroll > 0.0 { 13.0 } else { 8.0 };
         let mut list = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt("session-scenes")
@@ -3083,7 +3789,8 @@ impl Workstation {
             );
             let start = r.left_center() + vec2(13.0, 0.0);
             session_launch_icon(painter, start, queued, playing);
-            let label = Rect::from_min_max(r.min, pos2(r.right() - 22.0, r.bottom()));
+            let label =
+                Rect::from_min_max(r.min, pos2(r.right() - number_inset - 18.0, r.bottom()));
             text(
                 &painter.with_clip_rect(label),
                 r.left_center() + vec2(26.0, 0.0),
@@ -3094,7 +3801,7 @@ impl Workstation {
             );
             text(
                 painter,
-                r.right_center() - vec2(8.0, 0.0),
+                r.right_center() - vec2(number_inset, 0.0),
                 Align2::RIGHT_CENTER,
                 scene + 1,
                 10.0,
@@ -3104,7 +3811,10 @@ impl Workstation {
                 self.command(Command::Scene(scene));
             }
             response
-                .on_hover_text(format!("Launch scene {} · {name}", scene + 1))
+                .control_info(
+                    &name,
+                    "Launches this scene across the Session tracks. Right-click to rename it.",
+                )
                 .context_menu(|ui| {
                     let mut name = name.clone();
                     if ui
@@ -3146,25 +3856,21 @@ impl Workstation {
                 }
             }
         }
-        let stop = layout.stop(panel);
-        let response = ui.interact(stop, ui.id().with("stop-session"), Sense::click());
+        let label = layout.stop(panel);
+        let stop = label.with_max_y(layout.mixer_top);
+        let response = ui
+            .interact(stop, ui.id().with("stop-session"), Sense::click())
+            .control_info("Stop All Clips", "Stops playback of every Session clip.");
         ui.painter().rect_filled(
             stop,
             0,
             if response.hovered() {
-                CONTROL
+                palette.shell.lerp_to_gamma(palette.ink(TEXT), 0.10)
             } else {
                 palette.shell
             },
         );
-        text(
-            ui.painter(),
-            stop.center(),
-            Align2::CENTER_CENTER,
-            "Stop all clips",
-            11.0,
-            TEXT,
-        );
+        control_skin::centered_label(ui.painter(), label, "Stop all clips", 11.0, TEXT);
         if response.clicked() {
             for t in 0..self.project.tracks.len() {
                 self.command(Command::StopTrack(t));
@@ -3174,8 +3880,8 @@ impl Workstation {
 
     fn session_scene_scrollbar(&mut self, ui: &Ui, layout: &SessionLayout) {
         let rect = Rect::from_min_max(
-            pos2(layout.scenes.right() - 5.0, layout.clip_top),
-            pos2(layout.scenes.right(), layout.stop_y),
+            pos2(layout.master.right() - 5.0, layout.clip_top),
+            pos2(layout.master.right(), layout.stop_y),
         );
         let response = ui.interact(
             rect.expand2(vec2(2.0, 0.0)),
@@ -3202,7 +3908,7 @@ impl Workstation {
         );
     }
 
-    fn session_master(&mut self, ui: &mut Ui, layout: &SessionLayout) {
+    fn session_master(&mut self, ui: &mut Ui, layout: &SessionLayout, offset: f32) {
         let rect = layout.master;
         ui.painter()
             .rect_filled(rect, 0, control_skin::palette(ui.ctx()).panel);
@@ -3221,39 +3927,20 @@ impl Workstation {
         let response = ui.interact(header, ui.id().with("select-master"), Sense::click());
         self.select_master_channel(response.clone());
         response.context_menu(|ui| self.master_channel_menu(ui));
-        let stop = layout.stop(rect);
-        text(
-            ui.painter(),
-            stop.center(),
-            Align2::CENTER_CENTER,
-            "Stereo output",
-            11.0,
-            MUTED,
-        );
+        self.session_scenes(ui, layout, offset);
         self.session_mixer_card(ui, MASTER_CHANNEL, layout.mix(rect));
     }
 
     fn session_mixer_card(&mut self, ui: &mut Ui, track: usize, rect: Rect) {
         let palette = control_skin::palette(ui.ctx());
         let p = ui.painter();
-        let face = Rect::from_min_max(rect.min, rect.max + vec2(0.0, f32::from(PANE_GAP)));
-        if palette.alloy {
-            control_skin::plate(
-                p,
-                face,
-                Color32::from_rgb(97, 113, 122),
-                Color32::from_rgb(59, 72, 82),
-            );
-        } else if palette.hardware() {
-            control_skin::plate(
-                p,
-                face,
-                Color32::from_rgb(67, 67, 61),
-                Color32::from_rgb(43, 45, 42),
-            );
+        let selected = if track == MASTER_CHANNEL {
+            self.device_master
         } else {
-            p.rect_filled(face, 0, palette.shell);
-        }
+            !self.device_master && self.track == track
+        };
+        let fill = palette.shell.lerp_to_gamma(palette.panel, 0.32);
+        p.rect_filled(rect, 0, palette.session_selection(fill, selected));
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt(("session-mixer", track))
@@ -3275,6 +3962,7 @@ impl Workstation {
         let track = &self.project.tracks[t];
         let color = track_color(track.color);
         let instrument = track.instrument;
+        let channel_muted = track.mute;
         let kind = if instrument.is_some() {
             "MIDI"
         } else {
@@ -3290,32 +3978,28 @@ impl Workstation {
         strip.set_clip_rect(rect.intersect(ui.clip_rect()));
         let ui = &mut strip;
         let header = layout.header(rect);
-        let h = ui.interact(header, ui.id().with("header"), Sense::click());
+        let h = ui
+            .interact(header, ui.id().with("header"), Sense::click())
+            .control_info(
+                &name,
+                "Selects this track. Double-click to open its devices.",
+            );
         let p = ui.painter().clone();
         let palette = control_skin::palette(ui.ctx());
-        p.rect_filled(
-            rect,
-            0,
-            if self.track == t && !self.device_master {
-                control_skin::palette(ui.ctx())
-                    .panel
-                    .lerp_to_gamma(color, 0.065)
-            } else {
-                control_skin::palette(ui.ctx()).panel
-            },
-        );
+        let selected = self.track == t && !self.device_master;
+        p.rect_filled(rect, 0, palette.session_selection(palette.panel, selected));
         paint_session_channel_header(
             &p,
             header,
             &name,
             (width >= 140.0 && instrument.is_some()).then_some(kind),
             color,
-            !self.device_master && self.track == t,
+            selected,
             instrument.is_none(),
         );
         if instrument.is_none() {
             let arm =
-                Rect::from_center_size(header.right_center() - vec2(13.0, 0.0), vec2(21.0, 18.0));
+                Rect::from_center_size(header.right_center() - vec2(18.5, 0.0), vec2(21.0, 18.0));
             if mix_switch(
                 ui,
                 arm,
@@ -3347,7 +4031,11 @@ impl Workstation {
         );
         slots.set_clip_rect(slot_window.intersect(ui.clip_rect()));
         let p = slots.painter().clone();
-        p.rect_filled(slot_window, 0, palette.canvas);
+        p.rect_filled(
+            slot_window,
+            0,
+            palette.session_selection(palette.canvas, selected),
+        );
         for s in 0..layout.scene_count {
             let selection = Selection::Slot(t, s);
             let slot = layout.slot(rect, s, offset);
@@ -3397,8 +4085,12 @@ impl Workstation {
                 } else {
                     palette.canvas.lerp_to_gamma(color, amount)
                 };
-                p.rect_filled(slot, 0, bg);
-                session_launch_icon(&p, launch.center(), ready, launched);
+                let mut clip_painter = p.clone();
+                if channel_muted {
+                    clip_painter.multiply_opacity(0.44);
+                }
+                clip_painter.rect_filled(slot, 0, bg);
+                session_launch_icon(&clip_painter, launch.center(), ready, launched);
                 let thumbnail = body.height() >= 40.0;
                 let name_y = if thumbnail {
                     body.top() + 12.0
@@ -3406,7 +4098,7 @@ impl Workstation {
                     body.center().y
                 };
                 text(
-                    &p.with_clip_rect(body.shrink2(vec2(4.0, 0.0))),
+                    &clip_painter.with_clip_rect(body.shrink2(vec2(4.0, 0.0))),
                     pos2(body.left() + 4.0, name_y),
                     Align2::LEFT_CENTER,
                     &clip.name,
@@ -3419,12 +4111,12 @@ impl Workstation {
                         body.right_bottom() - vec2(7.0, 5.0),
                     );
                     clip_thumbnail(
-                        &p.with_clip_rect(preview),
+                        &clip_painter.with_clip_rect(preview),
                         preview,
                         clip,
                         color,
                         self.project.tempo,
-                        1.1,
+                        1.0,
                     );
                 }
                 if b.clicked() || l.clicked() {
@@ -3433,7 +4125,12 @@ impl Workstation {
                 if b.double_clicked() {
                     self.show_detail(DetailPane::Clip, false);
                 }
-                if l.on_hover_text("Launch clip").clicked() {
+                if l.control_info(
+                    "Launch Clip",
+                    "Starts this Session clip using the current launch quantization.",
+                )
+                .clicked()
+                {
                     self.command(Command::Launch(t, s));
                 }
                 b.context_menu(|ui| self.clip_menu(ui, selection));
@@ -3511,21 +4208,19 @@ impl Workstation {
         let response = ui.interact(stop, ui.id().with("stop-clip"), Sense::click());
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Stop clip"));
-        ui.painter().rect_filled(
-            stop,
-            3,
-            if response.hovered() {
-                palette.shell
-            } else {
-                palette.panel
-            },
-        );
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(stop, 0, palette.session_selection(palette.shell, selected));
+        }
         ui.painter().rect_filled(
             Rect::from_center_size(stop.center(), vec2(7.0, 7.0)),
             1,
             if active >= 0 { TEXT } else { MUTED },
         );
-        if response.on_hover_text("Stop clips on this track").clicked() {
+        if response
+            .control_info("Stop Clip", "Stops Session playback on this track.")
+            .clicked()
+        {
             self.command(Command::StopTrack(t));
         }
         self.session_mixer_card(ui, t, layout.mix(rect));
@@ -3545,47 +4240,42 @@ impl Workstation {
         let p = ui.painter().clone();
         let at = |x, y, w, h| Rect::from_min_size(rect.min + vec2(x, y), vec2(w, h));
         let palette = control_skin::palette(ui.ctx());
-        let roomy = rect.width() >= 146.0;
-        let compact = height < if roomy { 188.0 } else { 170.0 };
-        let meter_width = if roomy { 20.0 } else { 13.0 };
-        let knob = if compact {
-            28.0
-        } else if roomy {
-            46.0
-        } else {
-            28.0
-        };
-        let gap = if roomy { 10.0 } else { 4.0 };
-        let scale_width = 23.0;
-        let travel_top = if compact { 20.0 } else { 32.0 };
-        let travel = (height - travel_top - 54.0).max(12.0);
-        let fader_width = if roomy { 32.0 } else { 26.0 };
-        let group_width =
-            fader_width + scale_width + meter_width + gap + if master { 0.0 } else { knob + gap };
-        let left = ((rect.width() - group_width) * 0.5).max(1.0);
-        let meter_x = left + fader_width + gap + scale_width;
-        let control_x = meter_x + meter_width + gap;
-        let name_plate = at(0.0, 1.0, rect.width(), if compact { 16.0 } else { 23.0 });
-        if palette.alloy || palette.hardware() {
-            control_skin::well(&p, name_plate, 3);
-        }
-        let label_size = if compact { 11.0 } else { 12.0 };
+        let compact = height < 242.0;
+        let meter_width = 19.0;
+        let meter_x = 17.0;
+        let divider_x = rect.width() * 0.45;
+        let control_x = divider_x + 6.0;
+        let control_width = (rect.width() - control_x).max(1.0);
+        let name_plate = at(0.0, 1.0, rect.width(), 24.0);
+        p.rect(
+            name_plate,
+            3,
+            palette.recess(),
+            Stroke::new(1.0_f32, palette.control_border()),
+            StrokeKind::Inside,
+        );
+        p.rect_filled(
+            Rect::from_center_size(name_plate.left_center() + vec2(13.0, 0.0), vec2(8.0, 8.0)),
+            2,
+            color,
+        );
+        let label_size = if compact { 11.5 } else { 13.0 };
         if let Some(track) = track {
             let mut name = track.name.clone();
-            let label_color = if self.track == t && !self.device_master {
-                color
-            } else {
-                TEXT
-            };
             let response = ui.put(
                 name_plate,
                 egui::TextEdit::singleline(&mut name)
                     .id(ui.id().with("track-name"))
                     .font(FontId::proportional(label_size))
-                    .text_color(palette.ink(label_color))
+                    .text_color(palette.ink(TEXT))
                     .hint_text("Track name")
                     .frame(false)
-                    .margin(Margin::symmetric(7, 0))
+                    .margin(Margin {
+                        left: 24,
+                        right: 7,
+                        top: 0,
+                        bottom: 0,
+                    })
                     .min_size(name_plate.size())
                     .vertical_align(Align::Center),
             );
@@ -3604,33 +4294,23 @@ impl Workstation {
         } else {
             text(
                 &p,
-                name_plate.left_center() + vec2(7.0, 0.0),
+                name_plate.left_center() + vec2(24.0, 0.0),
                 Align2::LEFT_CENTER,
                 "Master",
                 label_size,
-                color,
+                palette.ink(TEXT),
             );
         }
-        let rail = at(left, travel_top, fader_width, travel);
-        fader(
-            ui,
-            rail,
-            ui.id().with(("gain", t)),
-            &mut gain,
-            true,
-            color,
-            if master {
-                "Master volume"
-            } else {
-                "Track volume"
-            },
+        let controls_top = if compact { 27.0 } else { 30.0 };
+        let meter_top = controls_top + 7.0;
+        let range_height = (height - meter_top - 36.0).max(14.0);
+        let divider = p.round_to_pixel_center(rect.left() + divider_x);
+        p.vline(
+            divider,
+            rect.top() + 31.0..=rect.bottom() - 6.0,
+            Stroke::new(1.0 / p.pixels_per_point(), palette.grid_ink(42)),
         );
-        let meter = at(
-            meter_x,
-            travel_top + 7.0,
-            meter_width,
-            (travel - 14.0).max(14.0),
-        );
+        let meter = at(meter_x, meter_top, meter_width, range_height);
         if palette.alloy || palette.hardware() {
             control_skin::well(&p, meter.expand(2.0), 3);
         }
@@ -3638,119 +4318,287 @@ impl Workstation {
         let levels = if master {
             self.master_stereo()
         } else {
-            self.engine
-                .as_ref()
-                .map_or([0.0; 2], |engine| engine.meter.track_stereo(t))
+            self.track_stereo(t)
         };
-        let peak = levels[0].max(levels[1]);
-        let rms = self.stereo_rms(t);
-        let stereo_rms = ((rms[0] * rms[0] + rms[1] * rms[1]) * 0.5).sqrt();
-        let readouts = at(0.0, height - 53.0, rect.width(), 24.0);
-        let readout_size = if rect.width() >= 108.0 { 10.0 } else { 9.0 };
-        for (row, label, level, ink) in [
-            (0.0, "Peak", peak, if peak >= 1.0 { CORAL } else { TEXT }),
-            (12.0, "RMS", stereo_rms, MUTED),
-        ] {
-            p.text(
-                readouts.center_top() + vec2(0.0, row + 6.0),
-                Align2::CENTER_CENTER,
-                format!("{label} {} dBFS", dbfs_readout(level)),
-                FontId::monospace(readout_size),
-                palette.ink(ink),
-            );
-        }
-        ui.interact(
-            readouts,
-            ui.id().with(("level-readouts", t)),
-            Sense::hover(),
-        )
-        .on_hover_text(format!(
-            "Post-fader level (dBFS)\nPeak  L {}  R {}\nRMS   L {}  R {}",
-            dbfs_readout(levels[0]),
-            dbfs_readout(levels[1]),
-            dbfs_readout(rms[0]),
-            dbfs_readout(rms[1]),
-        ));
         if master {
-            self.output_meter(ui, meter, true);
-        } else {
-            track_stereo_strips(&p, meter, levels);
-            pan_dial(
-                ui,
-                at(control_x, travel_top - 1.0, knob, knob),
-                ui.id().with(("pan", t)),
-                &mut pan,
-            );
-            let switch_top =
-                (travel_top + knob + 4.0).min(height - if compact { 20.0 } else { 48.0 });
-            let switch_width = if compact {
-                14.0
-            } else if roomy {
-                29.0
-            } else {
-                24.0
-            };
-            let switch_height = if compact { 17.0 } else { 22.0 };
-            let switch_x = control_x
-                + (knob
-                    - if compact {
-                        2.0 * switch_width + 2.0
-                    } else {
-                        switch_width
-                    })
-                    * 0.5;
-            if mix_switch(
-                ui,
-                at(switch_x, switch_top, switch_width, switch_height),
-                ui.id().with(("mute", t)),
-                "M",
-                mute,
-                BLUE,
-                "Mute track",
-            ) {
-                mute = !mute;
+            stereo_strips(&p, meter, levels, &self.meter_hold, true);
+            if self.output_clipped() {
+                p.hline(meter.x_range(), meter.top(), Stroke::new(1.5_f32, CORAL));
             }
-            if mix_switch(
-                ui,
-                at(
-                    switch_x + if compact { switch_width + 2.0 } else { 0.0 },
-                    switch_top + if compact { 0.0 } else { switch_height + 4.0 },
-                    switch_width,
-                    switch_height,
+        } else {
+            track_stereo_strips(&p, meter, levels, true);
+        }
+        meter_gain(
+            ui,
+            meter,
+            (meter.top() - name_plate.bottom() - 6.0).max(1.0),
+            ui.id().with(("gain", t)),
+            &mut gain,
+            color,
+            if master {
+                "Master volume"
+            } else {
+                "Track volume"
+            },
+        );
+
+        let controls_bottom = height - if compact { 29.0 } else { 32.0 };
+        let rms = self.stereo_rms(t);
+        let peak = levels[0].max(levels[1]);
+        let stereo_rms = ((rms[0] * rms[0] + rms[1] * rms[1]) * 0.5).sqrt();
+        let knob = if compact { 28.0 } else { 34.0 };
+        let switch_top = controls_top + knob + if compact { 4.0 } else { 8.0 };
+        let switch_height = if compact { 18.0 } else { 19.0 };
+        let utility_button_gap = 7.0;
+        let utility_button_height = 18.0;
+        let readout_clearance = 9.0;
+        let utility_top = switch_top + switch_height + 6.0;
+        let readout_top = height - 30.0;
+        let rule = |y| {
+            p.hline(
+                rect.left() + control_x..=rect.right(),
+                p.round_to_pixel_center(rect.top() + y),
+                Stroke::new(1.0 / p.pixels_per_point(), palette.grid_ink(42)),
+            );
+        };
+        let switch_bottom = switch_top
+            + switch_height
+            + if master {
+                switch_height + MONITOR_ROW_GAP
+            } else {
+                0.0
+            };
+        let control_limit = if master {
+            height - 6.0
+        } else {
+            controls_bottom
+        };
+        let has_controls = control_width >= 72.0 && switch_bottom <= control_limit;
+        let utility_button_bottom = switch_bottom + utility_button_gap + utility_button_height;
+        let minimum_readout_top = if has_controls {
+            (if master {
+                switch_bottom
+            } else {
+                utility_button_bottom
+            }) + readout_clearance
+        } else {
+            controls_top
+        };
+        let show_readouts = control_width >= 50.0 && readout_top >= minimum_readout_top;
+        if show_readouts {
+            rule(readout_top - 3.0);
+            for (row, label, level, ink, hint) in [
+                (
+                    0.0,
+                    "Peak",
+                    peak,
+                    if peak >= 1.0 { CORAL } else { TEXT },
+                    "Displays the highest measured signal level in dBFS over the meter's measurement interval.",
                 ),
-                ui.id().with(("solo", t)),
-                "S",
-                solo,
-                AMBER,
-                "Solo track",
-            ) {
-                solo = !solo;
+                (
+                    14.0,
+                    "RMS",
+                    stereo_rms,
+                    TEXT,
+                    "Displays the root mean square signal level in dBFS over the meter's measurement interval.",
+                ),
+            ] {
+                let line = at(control_x, readout_top + row, control_width, 13.0);
+                text(
+                    &p,
+                    line.left_center() + vec2(1.0, 0.0),
+                    Align2::LEFT_CENTER,
+                    label,
+                    10.5,
+                    palette.ink(MUTED),
+                );
+                p.text(
+                    line.right_center() - vec2(2.0, 0.0),
+                    Align2::RIGHT_CENTER,
+                    dbfs_readout(level),
+                    FontId::monospace(11.0),
+                    palette.ink(ink),
+                );
+                ui.interact(
+                    line,
+                    ui.id().with(("level-readout", t, label)),
+                    Sense::hover(),
+                )
+                .control_info(label, hint)
+                .value_tip(format!("{} dBFS", dbfs_readout(level)));
             }
         }
-        let gain_box = Rect::from_center_size(
-            pos2(rail.center().x + 7.0, rect.bottom() - 16.0),
-            vec2(66.0, 21.0),
-        );
-        ui.scope(|ui| {
-            let visual = &mut ui.visuals_mut().widgets;
-            for widget in [
-                &mut visual.inactive,
-                &mut visual.hovered,
-                &mut visual.active,
-            ] {
-                widget.bg_fill = palette.recess();
-                widget.weak_bg_fill = palette.recess();
+        if has_controls {
+            let dial = at(
+                control_x + (control_width - knob) * 0.5,
+                controls_top,
+                knob,
+                knob,
+            );
+            if master {
+                let dial = dial.translate(vec2(rect.left() + control_x + 2.0 - dial.left(), 0.0));
+                self.session_monitor(
+                    ui,
+                    dial,
+                    at(control_x, switch_top, control_width, switch_height),
+                );
+            } else {
+                pan_dial(
+                    ui,
+                    dial,
+                    ui.id().with(("pan", t)),
+                    &mut pan,
+                    RotaryFace::Knob,
+                );
+                for (direction, label) in [(-1.0, "L"), (1.0, "R")] {
+                    text(
+                        &p,
+                        dial.center() + vec2(direction * (knob * 0.5 + 5.0), knob * 0.36),
+                        Align2::CENTER_CENTER,
+                        label,
+                        9.0,
+                        palette.ink(MUTED),
+                    );
+                }
+                let gap = 3.0;
+                let button = (control_width - 2.0 * gap) / 3.0;
+                if mix_switch(
+                    ui,
+                    at(control_x, switch_top, button, switch_height),
+                    ui.id().with(("mute", t)),
+                    "M",
+                    mute,
+                    BLUE,
+                    "Silences the channel's output.",
+                ) {
+                    mute = !mute;
+                }
+                if mix_switch(
+                    ui,
+                    at(control_x + button + gap, switch_top, button, switch_height),
+                    ui.id().with(("solo", t)),
+                    "S",
+                    solo,
+                    AMBER,
+                    "Isolates the channel for monitoring.",
+                ) {
+                    solo = !solo;
+                }
+                self.mixer_polarity(
+                    ui,
+                    t,
+                    at(
+                        control_x + 2.0 * (button + gap),
+                        switch_top,
+                        button,
+                        switch_height,
+                    ),
+                );
+                let bottom = if show_readouts {
+                    readout_top - readout_clearance
+                } else {
+                    height - 6.0
+                };
+                const UTILITY_HEIGHT: f32 = 96.0;
+                if bottom - utility_top >= UTILITY_HEIGHT && control_width >= 74.0 {
+                    rule(utility_top - 3.0);
+                    let utility_height = (bottom - utility_top).min(UTILITY_BASE_HEIGHT + 16.0);
+                    self.mixer_utility(
+                        ui,
+                        t,
+                        at(control_x, utility_top, control_width, utility_height),
+                    );
+                } else if bottom >= utility_button_bottom {
+                    let bounds = at(
+                        control_x,
+                        switch_bottom + utility_button_gap,
+                        control_width,
+                        utility_button_height,
+                    );
+                    let popup = ui
+                        .interact(bounds, ui.id().with(("compact-utility", t)), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .control_info(
+                            "Utility",
+                            "Opens Trim, Width, and Delay when the mixer strip is short.",
+                        );
+                    popup.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Utility")
+                    });
+                    p.rect(
+                        bounds,
+                        3,
+                        if popup.hovered() {
+                            palette.selected()
+                        } else {
+                            palette.shell
+                        },
+                        Stroke::new(1.0_f32, palette.control_border()),
+                        StrokeKind::Inside,
+                    );
+                    control_skin::centered_label(&p, bounds, "Utility", 11.0, TEXT);
+                    egui::Popup::menu(&popup)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            let (bounds, _) =
+                                ui.allocate_exact_size(vec2(90.0, UTILITY_HEIGHT), Sense::hover());
+                            self.mixer_utility(ui, t, bounds);
+                        });
+                }
             }
-            ui.put(
-                gain_box,
-                egui::DragValue::new(&mut gain)
-                    .range(-60.0..=6.0)
-                    .fixed_decimals(1)
-                    .speed(0.12)
-                    .suffix(" dB"),
-            )
-            .on_hover_text("Click the level to enter a value");
-        });
+        }
+        let gain_width = (divider_x - 6.0).min(56.0);
+        let gain_box = at(
+            (divider_x - gain_width) * 0.5,
+            height - 22.0,
+            gain_width,
+            20.0,
+        );
+        p.rect(
+            gain_box,
+            3,
+            palette.recess(),
+            Stroke::new(1.0_f32, palette.control_border()),
+            StrokeKind::Inside,
+        );
+        session_value(
+            ui,
+            gain_box.shrink(1.0),
+            FontId::proportional(11.5),
+            egui::DragValue::new(&mut gain)
+                .range(crate::project::SILENT_GAIN_DB..=6.0)
+                .custom_formatter(|gain, _| {
+                    if gain < -60.0 {
+                        "−∞".into()
+                    } else {
+                        format!("{gain:.1}")
+                    }
+                })
+                .custom_parser(|entered| match entered.trim() {
+                    "−∞" | "-∞" | "-inf" => Some(f64::from(crate::project::SILENT_GAIN_DB)),
+                    value => value.parse::<f64>().ok().map(|value| {
+                        if value < -60.0 {
+                            f64::from(crate::project::SILENT_GAIN_DB)
+                        } else {
+                            value
+                        }
+                    }),
+                })
+                .speed(0.12)
+                .suffix(" dB"),
+        )
+        .control_info(
+            "Volume",
+            "Adjusts the channel’s output after effects and processing. Click to enter a value.",
+        )
+        .value_tip(gain_label(gain));
+        if gain < -60.0 {
+            gain = if gain <= -60.5 {
+                crate::project::SILENT_GAIN_DB
+            } else {
+                -60.0
+            };
+        }
         if previous != (gain, pan, mute, solo) {
             self.gesture();
             if master {
@@ -3762,13 +4610,377 @@ impl Workstation {
         }
     }
 
+    fn session_monitor(&mut self, ui: &mut Ui, dial: Rect, switches: Rect) {
+        let before = self.monitor_trim;
+        let trim = monitor_trim_dial(
+            ui,
+            dial,
+            ui.id().with("monitor-trim"),
+            &mut self.monitor_trim,
+            RotaryFace::Knob,
+        );
+        if self.library.persist_workspace
+            && (trim.drag_stopped() || before != self.monitor_trim && !trim.dragged())
+        {
+            crate::browser::save_workspace_value("monitor-trim-db", &self.monitor_trim.to_string());
+        }
+        let readout_x = (dial.right() + switches.right()) * 0.5;
+        text(
+            ui.painter(),
+            pos2(readout_x, dial.center().y - 6.0),
+            Align2::CENTER_CENTER,
+            "Trim",
+            9.5,
+            MUTED,
+        );
+        text(
+            ui.painter(),
+            pos2(readout_x, dial.center().y + 6.0),
+            Align2::CENTER_CENTER,
+            gain_label(self.monitor_trim),
+            9.5,
+            BLUE,
+        );
+        let inset = (switches.width() - MONITOR_ROW_GAP) * 0.5;
+        let dim = switches.with_max_x(switches.left() + inset);
+        let mono = switches.with_min_x(switches.right() - inset);
+        if mix_switch(
+            ui,
+            dim,
+            ui.id().with("dim"),
+            "DIM",
+            self.monitor_dim,
+            AMBER,
+            "Temporarily lowers the listening level by the amount set in Audio Preferences.",
+        ) {
+            self.monitor_dim = !self.monitor_dim;
+        }
+        if mix_switch(
+            ui,
+            mono,
+            ui.id().with("mono"),
+            "Mono",
+            self.monitor_mono,
+            BLUE,
+            "Check the Master mix in mono. The reference stays stereo.",
+        ) {
+            self.monitor_mono = !self.monitor_mono;
+        }
+        let available = !self.project.reference.clips.is_empty();
+        let reference_selected = available && self.reference_b;
+        let group = switches.translate(vec2(0.0, switches.height() + MONITOR_ROW_GAP));
+        let p = ui.painter();
+        let palette = control_skin::palette(ui.ctx());
+        p.rect_filled(group, 3, palette.recess());
+        let split = group.center().x;
+        for (b, label, segment) in [
+            (false, "A", group.with_max_x(split)),
+            (true, "B", group.with_min_x(split)),
+        ] {
+            let enabled = !b || available;
+            let active = b == reference_selected;
+            let hint = match (b, available) {
+                (false, _) => "A · Monitor the Master mix.",
+                (true, true) => "B · Monitor the dry reference audio.",
+                (true, false) => {
+                    "B · Add audio to the Arrangement reference lane to enable reference monitoring."
+                }
+            };
+            let response = ui
+                .interact(
+                    segment,
+                    ui.id().with(("reference-source", b)),
+                    if enabled {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                )
+                .control_info(if b { "Reference B" } else { "Mix A" }, hint);
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::RadioButton, enabled, active, hint)
+            });
+            if active || enabled && response.hovered() {
+                let inset = segment.shrink(1.0);
+                let face = if b {
+                    inset.with_min_x(split)
+                } else {
+                    inset.with_max_x(split)
+                };
+                let rounding = egui::CornerRadius {
+                    nw: if b { 0 } else { 2 },
+                    sw: if b { 0 } else { 2 },
+                    ne: if b { 2 } else { 0 },
+                    se: if b { 2 } else { 0 },
+                };
+                p.rect_filled(
+                    face,
+                    rounding,
+                    palette
+                        .panel
+                        .lerp_to_gamma(palette.ink(BLUE), if active { 0.32 } else { 0.15 }),
+                );
+            }
+            control_skin::centered_label(
+                p,
+                segment,
+                label,
+                10.5,
+                if enabled { TEXT } else { MUTED },
+            );
+            if enabled && response.clicked() {
+                self.reference_b = b;
+            }
+        }
+        let border = Stroke::new(1.0_f32, palette.control_border());
+        p.rect_stroke(group, 3, border, StrokeKind::Inside);
+        p.vline(
+            p.round_to_pixel_center(split),
+            group.top() + 1.0..=group.bottom() - 1.0,
+            border,
+        );
+    }
+
+    fn mixer_utility_index(&self, track: usize) -> Option<usize> {
+        self.project
+            .effects
+            .iter()
+            .position(|effect| effect.target == track && crate::channel_strip::is_utility(effect))
+    }
+
+    fn mixer_polarity(&mut self, ui: &Ui, track: usize, rect: Rect) {
+        let slot = self.mixer_utility_index(track);
+        let active = crate::channel_strip::Settings::read(
+            slot.map(|index| &self.project.effects[index]),
+            None,
+        )
+        .polarity;
+        let response = ui
+            .interact(rect, ui.id().with(("polarity", track)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, active, "Polarity invert")
+        });
+        control_skin::draw_switch(ui, rect, "Ø", active, BLUE, &response);
+        let next = response
+            .clicked()
+            .then(|| !active && !ui.input(|input| input.modifiers.alt))
+            .filter(|next| *next != active);
+        self.mixer_utility_edit(
+            track,
+            crate::channel_strip::POLARITY,
+            next.map(f64::from),
+            &response.control_info("Polarity", "Inverts the signal polarity, which can help resolve cancellation between overlapping signals. Alt-click to reset. Right-click for automation."),
+        );
+    }
+
+    fn mixer_utility(&mut self, ui: &mut Ui, track: usize, bounds: Rect) {
+        use crate::channel_strip::{DELAY, TRIM, WIDTH};
+        let palette = control_skin::palette(ui.ctx());
+        let settings = crate::channel_strip::Settings::read(
+            self.mixer_utility_index(track)
+                .map(|index| &self.project.effects[index]),
+            None,
+        );
+        let rows = [
+            (
+                TRIM,
+                "Trim",
+                f64::from(settings.trim),
+                0.0,
+                -24.0..=24.0,
+                0.1,
+                1,
+                " dB",
+                "Adjusts signal gain before effects and processing. Unlike the volume fader, it changes the level entering the channel's device chain.",
+            ),
+            (
+                WIDTH,
+                "Width",
+                f64::from(settings.width),
+                100.0,
+                0.0..=200.0,
+                0.5,
+                0,
+                "%",
+                "Adjusts the stereo image. 0% is mono, 100% preserves the original stereo image, and values above 100% increase stereo width.",
+            ),
+            (
+                DELAY,
+                "Delay",
+                f64::from(settings.delay),
+                0.0,
+                -100.0..=100.0,
+                0.05,
+                2,
+                "ms",
+                "Adjusts the channel's timing relative to other channels, allowing precise timing and phase alignment.",
+            ),
+        ];
+        let font = FontId::monospace(9.0);
+        let base_height = bounds.height().min(UTILITY_BASE_HEIGHT);
+        let row_height = base_height / 3.0;
+        let row_gap = (bounds.height() - base_height) * 0.5;
+        for (row, (id, label, original, default, range, speed, decimals, unit, hint)) in
+            rows.into_iter().enumerate()
+        {
+            let value_width = [range.start(), range.end()]
+                .into_iter()
+                .map(|end| {
+                    ui.painter()
+                        .layout_no_wrap(
+                            format!("{end:.decimals$}{unit}"),
+                            font.clone(),
+                            palette.ink(TEXT),
+                        )
+                        .size()
+                        .x
+                })
+                .fold(30.0_f32, f32::max)
+                .ceil()
+                + 2.0;
+            let row_start = bounds.top() + row as f32 * (row_height + row_gap);
+            let top = row_start + (row_height - 32.0) * 0.5;
+            let knob_on_left = row % 2 == 0;
+            if row < 2 {
+                let painter = ui.painter();
+                let y = painter.round_to_pixel_center(row_start + row_height + row_gap * 0.5);
+                let left = bounds.left() + 2.0;
+                let right = bounds.right() - 2.0;
+                let (low, high) = if knob_on_left {
+                    (y + 3.5, y - 3.0)
+                } else {
+                    (y - 3.0, y + 3.5)
+                };
+                painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+                    [
+                        pos2(left, low),
+                        pos2(bounds.center().x + 6.0, low),
+                        pos2(bounds.center().x - 6.0, high),
+                        pos2(right, high),
+                    ],
+                    false,
+                    Color32::TRANSPARENT,
+                    Stroke::new(1.0 / painter.pixels_per_point(), palette.grid_ink(40)),
+                ));
+            }
+            let value_x = if knob_on_left {
+                bounds.left()
+            } else {
+                bounds.right() - value_width
+            };
+            let value_rect =
+                Rect::from_min_size(pos2(value_x, top + 21.0), vec2(value_width, 12.0));
+            let knob =
+                Rect::from_center_size(pos2(value_rect.center().x, top + 10.5), vec2(25.0, 21.0));
+            let (label_x, align) = if knob_on_left {
+                (value_rect.right() + 3.0, Align2::LEFT_CENTER)
+            } else {
+                (value_rect.left() - 3.0, Align2::RIGHT_CENTER)
+            };
+            text(
+                ui.painter(),
+                pos2(label_x, knob.center().y),
+                align,
+                label,
+                9.5,
+                palette.ink(MUTED),
+            );
+            let min = *range.start();
+            let span = *range.end() - min;
+            let unit_value = ((original - min) / span) as f32;
+            let (knob_response, next) = rotary_input(
+                ui,
+                knob,
+                ui.id().with(("channel-utility-knob", track, id)),
+                label,
+                original as f32,
+                unit_value,
+                ((default - min) / span) as f32,
+            );
+            control_skin::draw_knob(
+                ui.painter(),
+                knob.center(),
+                next,
+                25.0 / 43.0,
+                AMBER,
+                knob_response.hovered() || knob_response.dragged() || knob_response.has_focus(),
+            );
+            let mut value = if next == unit_value {
+                original
+            } else {
+                min + f64::from(next) * span
+            };
+            let knob_response = knob_response
+                .control_info(label, format!("{hint}\nDrag vertically. Shift-drag for fine adjustment. Double-click or Alt-click to reset. Right-click for automation."))
+                .value_tip(format!("{value:.decimals$}{unit}"));
+            let response = session_value(
+                ui,
+                value_rect,
+                font.clone(),
+                egui::DragValue::new(&mut value)
+                    .range(range)
+                    .fixed_decimals(decimals)
+                    .speed(speed)
+                    .suffix(unit),
+            )
+            .control_info(label, format!("{hint}\nClick the value to type. Alt-click to reset. Right-click for automation."))
+            .value_tip(format!("{value:.decimals$}{unit}"));
+            if response.clicked() && ui.input(|input| input.modifiers.alt) {
+                value = default;
+                ui.memory_mut(|memory| memory.surrender_focus(response.id));
+            }
+            self.mixer_utility_edit(track, id, (value != original).then_some(value), &response);
+            self.mixer_utility_edit(track, id, None, &knob_response);
+        }
+    }
+
+    fn mixer_utility_edit(
+        &mut self,
+        track: usize,
+        id: usize,
+        value: Option<f64>,
+        response: &Response,
+    ) {
+        let device = crate::core_library::find(crate::channel_strip::KEY).unwrap();
+        let mut slot = self.mixer_utility_index(track);
+        if let Some(value) = value {
+            self.gesture();
+            let index = *slot.get_or_insert_with(|| {
+                self.project.effects.push(device.make(track));
+                self.project.effects.len() - 1
+            });
+            self.project.effects[index].controls[id].value =
+                device.normalized(id as u32, value).unwrap();
+        }
+        if let Some(index) = slot {
+            self.matrix_automation(response, index, id as u32);
+        } else {
+            response.context_menu(|ui| {
+                if text_button(ui, "Write automation at edit cursor").clicked() {
+                    self.edit();
+                    let mut effect = device.make(track);
+                    effect.automation.push(crate::effects::ControlAutomation {
+                        id: id as u32,
+                        points: vec![crate::project::Breakpoint {
+                            beat: self.arrange.cursor.beat,
+                            value: effect.controls[id].value as f32,
+                        }],
+                    });
+                    self.project.effects.push(effect);
+                    ui.close();
+                }
+            });
+        }
+    }
+
     fn master_channel_menu(&mut self, ui: &mut Ui) {
-        if ui.button("Open devices").clicked() {
+        if text_button(ui, "Open devices").clicked() {
             self.select_master();
             self.show_detail(DetailPane::Devices, false);
             ui.close();
         }
-        if ui.button("Show Volume automation").clicked() {
+        if text_button(ui, "Show Volume automation").clicked() {
             self.select_master();
             self.view = View::Arrangement;
             self.arrange.automation = true;
@@ -3780,13 +4992,40 @@ impl Workstation {
     }
 }
 
+fn session_value(ui: &mut Ui, rect: Rect, font: FontId, value: egui::DragValue<'_>) -> Response {
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::Center)),
+        |ui| {
+            ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+            ui.spacing_mut().button_padding = Vec2::ZERO;
+            ui.spacing_mut().interact_size = rect.size();
+            let style = ui.style_mut();
+            style.drag_value_text_style = egui::TextStyle::Monospace;
+            style.text_styles.insert(egui::TextStyle::Monospace, font);
+            let visuals = ui.visuals_mut();
+            visuals.extreme_bg_color = Color32::TRANSPARENT;
+            for widget in [
+                &mut visuals.widgets.inactive,
+                &mut visuals.widgets.hovered,
+                &mut visuals.widgets.active,
+            ] {
+                widget.bg_fill = Color32::TRANSPARENT;
+                widget.weak_bg_fill = Color32::TRANSPARENT;
+                widget.bg_stroke = Stroke::NONE;
+            }
+            ui.add_sized(rect.size(), value)
+        },
+    )
+    .inner
+}
+
 struct SessionLayout {
     tracks: Rect,
-    scenes: Rect,
     master: Rect,
     scene_count: usize,
     display_rows: usize,
-    scroll_reserve: f32,
     column: f32,
     slot_height: f32,
     clip_top: f32,
@@ -3797,38 +5036,23 @@ struct SessionLayout {
 }
 
 impl SessionLayout {
-    fn mixer_limits(surface: Rect, scroll_reserve: f32) -> std::ops::RangeInclusive<f32> {
-        let max = (surface.height() - 106.0 - scroll_reserve - f32::from(PANE_GAP)).max(66.0);
+    fn mixer_limits(surface: Rect) -> std::ops::RangeInclusive<f32> {
+        let max = (surface.height() - 106.0 - f32::from(PANE_GAP)).max(66.0);
         max.min(134.0)..=max
     }
 
-    fn new(surface: Rect, track_count: usize, scene_count: usize, height: Option<f32>) -> Self {
+    fn new(surface: Rect, scene_count: usize, height: Option<f32>) -> Self {
         let content = surface;
-        let master_width = (content.width() * 0.13).clamp(119.0, 175.0);
-        let scenes_width = (content.width() * 0.125).clamp(104.0, 163.0);
-        let master = Rect::from_min_max(
-            pos2(content.right() - master_width, content.top()),
-            content.max,
-        );
+        let column = (content.width() * 0.115).clamp(162.0, 172.0);
+        let master = Rect::from_min_max(pos2(content.right() - column, content.top()), content.max);
         let gutter = f32::from(SECTION_GAP);
-        let scenes = Rect::from_min_size(
-            pos2(master.left() - gutter - scenes_width, content.top()),
-            vec2(scenes_width, content.height()),
-        );
         let tracks =
-            Rect::from_min_max(content.min, pos2(scenes.left() - gutter, content.bottom()));
-        let minimum_column = (content.width() * 0.12).clamp(148.0, 178.0);
-        let column = (tracks.width() / track_count.max(1) as f32).max(minimum_column);
-        let scroll_reserve = if column * track_count as f32 > tracks.width() + 0.5 {
-            9.0
-        } else {
-            0.0
-        };
-        let limits = Self::mixer_limits(surface, scroll_reserve);
+            Rect::from_min_max(content.min, pos2(master.left() - gutter, content.bottom()));
+        let limits = Self::mixer_limits(surface);
         let mixer_height = height
-            .unwrap_or_else(|| (content.height() * 0.43).clamp(155.0, 278.0))
+            .unwrap_or(278.0)
             .clamp(*limits.start(), *limits.end());
-        let mixer_top = content.bottom() - mixer_height - scroll_reserve - f32::from(PANE_GAP);
+        let mixer_top = content.bottom() - mixer_height - f32::from(PANE_GAP);
         let stop_y = mixer_top - 31.0;
         let clip_top = content.top() + 35.0;
         let clip_height = (stop_y - clip_top).max(0.0);
@@ -3840,11 +5064,9 @@ impl SessionLayout {
         let max_scroll = (display_rows as f32 * slot_height - clip_height).max(0.0);
         Self {
             tracks,
-            scenes,
             master,
             scene_count,
             display_rows,
-            scroll_reserve,
             column,
             slot_height,
             clip_top,
@@ -3875,7 +5097,7 @@ impl SessionLayout {
     fn paint_row_dividers(&self, painter: &Painter, offset: f32) {
         let pixel = 1.0 / painter.pixels_per_point();
         let stroke = Stroke::new(pixel, LINE);
-        for column in [self.tracks, self.scenes] {
+        for column in [self.tracks, self.master] {
             let lane = self.slot_window(column);
             let p = painter.with_clip_rect(lane);
             for row in 0..=self.display_rows {
@@ -3892,15 +5114,15 @@ impl SessionLayout {
         }
     }
     fn stop(&self, column: Rect) -> Rect {
-        Rect::from_min_size(
-            pos2(column.left() + 1.0, self.stop_y + 1.0),
-            vec2(column.width() - 2.0, 23.0),
+        Rect::from_min_max(
+            pos2(column.left(), self.stop_y),
+            pos2(column.right(), self.mixer_top - SESSION_MIX_RESIZE_HEIGHT),
         )
     }
     fn mix(&self, column: Rect) -> Rect {
         Rect::from_min_size(
             pos2(column.left(), self.mixer_top),
-            vec2(column.width(), self.mixer_height),
+            vec2(column.width(), self.mixer_height + f32::from(PANE_GAP)),
         )
     }
 }
@@ -3912,7 +5134,7 @@ mod session_layout_tests {
     #[test]
     fn session_scrolls_scene_rows_without_moving_the_mixer_or_rails() {
         let surface = Rect::from_min_size(pos2(290.0, 124.0), vec2(650.0, 292.0));
-        let layout = SessionLayout::new(surface, 12, crate::project::MAX_SCENES, None);
+        let layout = SessionLayout::new(surface, crate::project::MAX_SCENES, None);
         let track = Rect::from_min_size(
             layout.tracks.min,
             vec2(layout.column, layout.tracks.height()),
@@ -3924,16 +5146,12 @@ mod session_layout_tests {
         assert!((first_position.top() - scrolled.top() - layout.slot_height).abs() < 0.001);
         assert_eq!(
             scrolled.top(),
-            layout.slot(layout.scenes, scene, layout.slot_height).top()
+            layout.slot(layout.master, scene, layout.slot_height).top()
         );
         assert_eq!(layout.mix(track).top(), layout.mix(layout.master).top());
-        assert!(layout.mix(track).bottom() < surface.bottom());
+        assert_eq!(layout.mix(track).bottom(), surface.bottom());
         assert_eq!(
-            layout.scenes.left() - layout.tracks.right(),
-            f32::from(SECTION_GAP)
-        );
-        assert_eq!(
-            layout.master.left() - layout.scenes.right(),
+            layout.master.left() - layout.tracks.right(),
             f32::from(SECTION_GAP)
         );
     }
@@ -3941,37 +5159,43 @@ mod session_layout_tests {
     #[test]
     fn session_cells_share_full_width_edges_at_fractional_scroll_offsets() {
         let surface = Rect::from_min_size(pos2(190.0, 90.0), vec2(1187.0, 603.0));
-        let layout = SessionLayout::new(surface, 5, 6, None);
+        let layout = SessionLayout::new(surface, 6, None);
         let track = Rect::from_min_size(
             layout.tracks.min,
             vec2(layout.column, layout.tracks.height()),
         );
         let first = layout.slot(track, 0, 0.0);
         assert_eq!(first.top(), layout.header(track).bottom());
+        let stop = layout.stop(layout.master);
+        assert_eq!(stop.top(), layout.slot_window(layout.master).bottom());
+        assert_eq!(stop.x_range(), layout.master.x_range());
+        assert_eq!(stop.bottom() + SESSION_MIX_RESIZE_HEIGHT, layout.mixer_top);
         let next_column = track.translate(vec2(layout.column, 0.0));
         for offset in [0.0, 12.375] {
             let cell = layout.slot(track, 2, offset);
             assert_eq!(cell.right(), layout.slot(next_column, 2, offset).left());
             assert_eq!(cell.bottom(), layout.slot(track, 3, offset).top());
-            assert_eq!(cell.top(), layout.slot(layout.scenes, 2, offset).top());
+            assert_eq!(cell.top(), layout.slot(layout.master, 2, offset).top());
         }
     }
 }
 
 fn session_launch_icon(p: &Painter, center: Pos2, queued: bool, playing: bool) {
-    if queued {
-        p.circle_stroke(center, 4.0, Stroke::new(1.45_f32, AMBER));
-    } else {
-        p.add(egui::Shape::convex_polygon(
-            vec![
-                center + vec2(-3.0, -4.5),
-                center + vec2(4.5, 0.0),
-                center + vec2(-3.0, 4.5),
-            ],
-            if playing { MINT } else { TEXT },
-            Stroke::NONE,
-        ));
-    }
+    center_icon(p, center, || {
+        if queued {
+            p.circle_stroke(center, 4.0, Stroke::new(1.45_f32, AMBER));
+        } else {
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    center + vec2(-3.0, -4.5),
+                    center + vec2(4.5, 0.0),
+                    center + vec2(-3.0, 4.5),
+                ],
+                if playing { MINT } else { TEXT },
+                Stroke::NONE,
+            ));
+        }
+    });
 }
 
 fn paint_session_channel_header(
@@ -3984,11 +5208,7 @@ fn paint_session_channel_header(
     has_arm: bool,
 ) {
     let palette = control_skin::palette(p.ctx());
-    let fill = if selected {
-        palette.selected()
-    } else {
-        palette.shell
-    };
+    let fill = palette.session_selection(palette.shell.lerp_to_gamma(color, 0.29), selected);
     p.rect_filled(rect, 0, fill);
     if palette.alloy {
         control_skin::plate(
@@ -3998,36 +5218,58 @@ fn paint_session_channel_header(
             fill.gamma_multiply(0.80),
         );
     }
-    p.rect_filled(
-        Rect::from_min_size(rect.min, vec2(rect.width(), 2.0)),
-        0,
-        color,
-    );
     let right = rect.right()
         - if kind.is_some() {
             41.0
         } else if has_arm {
-            29.0
+            35.0
         } else {
             4.0
         };
     let label = Rect::from_min_max(rect.min, pos2(right, rect.bottom()));
-    text(
-        &p.with_clip_rect(label),
-        rect.left_center() + vec2(10.0, 1.0),
-        Align2::LEFT_CENTER,
-        name,
-        12.5,
-        TEXT,
-    );
+    row_title_text(p, label, name, 10.0, 12.5);
     if let Some(kind) = kind {
-        text(
-            p,
-            rect.right_center() - vec2(8.0, -1.0),
-            Align2::RIGHT_CENTER,
-            kind,
-            9.5,
-            MUTED,
+        let ink = palette.ink(MUTED);
+        let galley = p.layout_no_wrap(kind.to_owned(), FontId::proportional(9.5), ink);
+        p.galley(
+            pos2(
+                rect.right() - 9.0 - galley.mesh_bounds.right(),
+                rect.center().y - galley.mesh_bounds.center().y,
+            ),
+            galley,
+            ink,
+        );
+    }
+}
+
+fn row_title_rect(p: &Painter, row: Rect, height: f32) -> Rect {
+    let bottom = (row.top() + height)
+        .round_to_pixels(p.pixels_per_point())
+        .min(row.bottom());
+    row.with_max_y(bottom)
+}
+
+fn row_title_divider(p: &Painter, title: Rect, color: Color32) {
+    let pixel = 1.0 / p.pixels_per_point();
+    p.rect_filled(
+        title.with_min_y((title.bottom() - pixel).max(title.top())),
+        0,
+        color,
+    );
+}
+
+fn row_title_text(p: &Painter, title: Rect, label: &str, padding: f32, size: f32) {
+    let color = control_skin::palette(p.ctx()).ink(TEXT);
+    let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(size), color);
+    let left = title.left() + padding;
+    if galley.mesh_bounds.is_positive() && left < title.right() {
+        p.with_clip_rect(title).galley(
+            pos2(
+                left - galley.mesh_bounds.left(),
+                title.center().y - galley.mesh_bounds.center().y,
+            ),
+            galley,
+            color,
         );
     }
 }
@@ -4040,45 +5282,47 @@ fn block(
     active: bool,
     tempo: f64,
     zoom: f32,
+    title_height: f32,
 ) {
-    let bg = control_skin::palette(p.ctx())
+    if !rect.intersect(p.clip_rect()).is_positive() {
+        return;
+    }
+    let p = &p.with_clip_rect(rect);
+    let palette = control_skin::palette(p.ctx());
+    let bg = palette
         .canvas
         .lerp_to_gamma(color, if active { 0.32 } else { 0.21 });
-    p.rect_filled(rect, 3, bg);
-    let title = Rect::from_min_max(
-        rect.min,
-        pos2(rect.right(), (rect.top() + 19.0).min(rect.bottom())),
+    p.rect_filled(
+        rect,
+        0,
+        Color32::from_rgba_unmultiplied(
+            color.r(),
+            color.g(),
+            color.b(),
+            if active { 88 } else { 60 },
+        ),
     );
+    let title = row_title_rect(p, rect, title_height);
     p.rect_filled(
         title,
-        egui::CornerRadius {
-            nw: 3,
-            ne: 3,
-            sw: 0,
-            se: 0,
-        },
+        0,
         bg.lerp_to_gamma(color, if active { 0.39 } else { 0.27 }),
     );
-    text(
-        &p.with_clip_rect(title.shrink2(vec2(3.0, 0.0))),
-        title.left_center() + vec2(6.0, 0.0),
-        Align2::LEFT_CENTER,
-        &clip.name,
-        10.5,
-        TEXT,
-    );
-    p.hline(
-        title.x_range(),
-        title.bottom() - 0.5,
-        Stroke::new(1.0_f32, color.gamma_multiply(0.44)),
-    );
+    row_title_text(p, title, &clip.name, 6.0, 10.5);
+    row_title_divider(p, title, palette.grid_ink(57));
     let body = Rect::from_min_max(
-        pos2(rect.left() + 2.0, title.bottom() + 2.0),
-        rect.right_bottom() - vec2(2.0, 3.0),
+        pos2(rect.left(), title.bottom() + 2.0),
+        rect.right_bottom() - vec2(0.0, 3.0),
     );
     clip_thumbnail(p, body, clip, color, tempo, zoom);
+    let pixel = 1.0 / p.pixels_per_point();
+    if rect.width() > pixel {
+        // Each clip owns its left seam, so touching clips share a single divider.
+        let seam = rect.with_max_x(rect.left() + pixel);
+        p.rect_filled(seam, 0, palette.grid_ink(128));
+    }
     if active {
-        p.rect_stroke(rect, 3, Stroke::new(1.3_f32, color), StrokeKind::Inside);
+        p.rect_stroke(rect, 0, Stroke::new(1.3_f32, color), StrokeKind::Inside);
     }
 }
 
@@ -4104,7 +5348,7 @@ fn clip_thumbnail(p: &Painter, body: Rect, clip: &Clip, color: Color32, tempo: f
                 );
             }
         }
-        Source::Audio { .. } => audio_waveform(p, body, clip, tempo, color, 1.25 * zoom),
+        Source::Audio { .. } => audio_waveform(p, body, clip, tempo, color, zoom),
     }
 }
 
@@ -4115,73 +5359,92 @@ fn pitch_limits(notes: &[Note], fallback: u8) -> (u8, u8) {
 }
 
 fn audio_waveform(p: &Painter, r: Rect, clip: &Clip, tempo: f64, color: Color32, zoom: f32) {
-    let Source::Audio {
-        rate,
-        frames: source,
-    } = &clip.source
-    else {
+    let Source::Audio { rate, frames } = &clip.source else {
         return;
     };
-    let Some(frames) = clip.audio_frames(tempo) else {
-        return;
-    };
-    let sample_rate = f64::from(*rate);
-    let source_offset = (clip.offset * sample_rate).fract();
-    let first_frame = (clip.offset * sample_rate).floor() as usize;
-    let duration = clip.beats * clip.unit(tempo);
-    let apply_fades = clip.fade_in > 0.0 || clip.fade_out > 0.0;
-    if frames.is_empty() {
-        return;
-    }
-    let count = (r.width().ceil() as usize).max(1);
-    let peaks = (frames.len() / count >= 64)
-        .then(|| wave_peaks::source(p.ctx(), source))
-        .flatten();
-    let mid = r.center().y;
     let visible = r.intersect(p.clip_rect());
-    if !visible.is_positive() {
+    if !visible.is_positive() || frames.is_empty() {
         return;
     }
+
+    let samples_per_beat = f64::from(*rate) * clip.source_unit(tempo);
+    let source_start = clip.offset * f64::from(*rate);
+    let span = clip.beats * samples_per_beat;
+    let seconds_per_beat = clip.unit(tempo);
+    let duration = clip.beats * seconds_per_beat;
+    let playback_rate = f64::from(*rate) * clip.audio.speed;
+    let count = (r.width().ceil() as usize).max(1);
+    let peaks = (span / count as f64 >= 64.0)
+        .then(|| wave_peaks::source(p.ctx(), frames))
+        .flatten();
+    let lanes = [r.with_max_y(r.center().y), r.with_min_y(r.center().y)];
+    let painters = lanes.map(|lane| p.with_clip_rect(lane));
+    let palette = control_skin::palette(p.ctx());
+    p.hline(
+        r.x_range(),
+        p.round_to_pixel_center(r.center().y),
+        Stroke::new(1.0 / p.pixels_per_point(), palette.grid_ink(37)),
+    );
     let to_bin = |x: f32| ((x - r.left()) / r.width() * count as f32) as usize;
+    let beats_per_bin = clip.beats / count as f64;
     for i in to_bin(visible.left())..=(to_bin(visible.right()) + 1).min(count - 1) {
-        let start = i * frames.len() / count;
-        let end = ((i + 1) * frames.len() / count).max(start + 1);
-        let mut lo = 0.0_f32;
-        let mut hi = 0.0_f32;
-        let from = (start as f64 - source_offset) / sample_rate;
-        let through = (end as f64 - source_offset) / sample_rate;
-        if let Some(peaks) = &peaks
-            && (!apply_fades
-                || (from >= clip.fade_left() && through <= duration - clip.fade_right()))
+        let from = i as f64 * beats_per_bin;
+        let through = (i + 1) as f64 * beats_per_bin;
+        let start = ((source_start + from * samples_per_beat).ceil() as usize).min(frames.len());
+        let end = (((source_start + through * samples_per_beat).floor() as usize)
+            .saturating_add(1))
+        .min(frames.len());
+        let interior = from * seconds_per_beat >= clip.fade_left()
+            && through * seconds_per_beat <= duration - clip.fade_right();
+        let raw = if let Some(peaks) = &peaks
+            && interior
         {
-            [lo, hi] = peaks.between(source, first_frame + start, first_frame + end);
+            peaks.between(frames, start, end)
         } else {
-            for (offset, &[left, right]) in frames[start..end]
-                .iter()
-                .enumerate()
-                .step_by(((end - start) / 48).max(1))
-            {
-                let envelope = if apply_fades {
-                    clip.fade_gain(
-                        ((start + offset) as f64 - source_offset) / sample_rate,
-                        duration,
+            frames[start..end].iter().enumerate().fold(
+                wave_peaks::EMPTY,
+                |peak, (offset, frame)| {
+                    let envelope = if interior {
+                        1.0
+                    } else {
+                        let elapsed = ((start + offset) as f64 - source_start) / playback_rate;
+                        clip.fade_gain(elapsed, duration)
+                    };
+                    wave_peaks::merge(
+                        peak,
+                        wave_peaks::sample(frame.map(|value| value * envelope)),
                     )
-                } else {
-                    1.0
-                };
-                lo = lo.min(left * envelope).min(right * envelope);
-                hi = hi.max(left * envelope).max(right * envelope);
-            }
+                },
+            )
+        };
+        let mut range = if start == end {
+            wave_peaks::EMPTY
+        } else {
+            raw.map(|peak| peak.map(|sample| sample * clip.audio.gain))
+        };
+        for beat in [from, through] {
+            range = wave_peaks::merge(
+                range,
+                wave_peaks::sample(crate::engine::render_clip(clip, None, beat, tempo)),
+            );
         }
-        let scale = r.height() * 0.5 * zoom;
-        let x = r.left() + i as f32 / count as f32 * r.width();
-        p.line_segment(
-            [
-                pos2(x, (mid - hi * scale).max(r.top())),
-                pos2(x, (mid - lo * scale).min(r.bottom()) + 0.5),
-            ],
-            Stroke::new(1.0_f32, color),
-        );
+        let x = r.left() + (i as f32 + 0.5) / count as f32 * r.width();
+        for ((lane, painter), [lo, hi]) in lanes.iter().zip(&painters).zip(range) {
+            let scale = lane.height() * 0.5 * zoom;
+            painter.line_segment(
+                [
+                    pos2(
+                        x,
+                        (lane.center().y - hi * scale).clamp(lane.top(), lane.bottom()),
+                    ),
+                    pos2(
+                        x,
+                        (lane.center().y - lo * scale).clamp(lane.top(), lane.bottom()) + 0.5,
+                    ),
+                ],
+                Stroke::new(1.0_f32, color),
+            );
+        }
     }
 }
 impl Workstation {
@@ -4235,7 +5498,7 @@ impl Workstation {
                     Sense::click_and_drag(),
                 )
                 .on_hover_and_drag_cursor(egui::CursorIcon::ResizeHorizontal)
-                .on_hover_text("Drag to resize the clip inspector. Double-click to reset.");
+                .info_tip("Drag to resize the clip inspector. Double-click to reset.");
             if grip.drag_started()
                 && let Some(press) = ui.input(|input| input.pointer.press_origin())
             {
@@ -4274,112 +5537,7 @@ impl Workstation {
                     let color = track_color(self.project.tracks[s.track()].color);
                     match &clip.source {
                         Source::Midi(_) => self.piano_roll(ui, s, color),
-                        Source::Audio { frames, rate } => {
-                            let frames = frames.clone();
-                            let rate = *rate;
-                            let from = (clip.offset * f64::from(rate)).floor() as usize;
-                            let until = ((clip.offset + clip.beats * clip.unit(self.project.tempo))
-                                * f64::from(rate))
-                            .ceil() as usize;
-                            let frames = &frames[from.min(frames.len())..until.min(frames.len())];
-                            frame(control_skin::palette(ui.ctx()).panel, 9, 5).show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("Sample").size(13.0).strong());
-                                    if compact(ui, "Reverse", false)
-                                        .on_hover_text("Reverse the selected audio clip")
-                                        .clicked()
-                                    {
-                                        self.reverse_audio_clip(s);
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        caption(
-                                            ui,
-                                            format!(
-                                                "{:.2} s  ·  {:.1} kHz",
-                                                frames.len() as f64 / f64::from(rate),
-                                                f64::from(rate) / 1000.0
-                                            ),
-                                        );
-                                    });
-                                });
-                            });
-                            let dims = vec2(
-                                ui.available_width(),
-                                (ui.available_height()
-                                    .min(ui.clip_rect().bottom() - ui.next_widget_position().y)
-                                    - 4.0)
-                                    .max(40.0),
-                            );
-                            let (r, response) = ui.allocate_exact_size(dims, Sense::click());
-                            let p = ui.painter();
-                            p.rect_filled(r, CONTENT_RADIUS, control_skin::palette(p.ctx()).canvas);
-                            p.hline(r.x_range(), r.center().y, Stroke::new(1.0_f32, LINE));
-                            let waveform_area = Rect::from_min_max(
-                                r.min + vec2(10.0, 22.0),
-                                r.max - vec2(10.0, 7.0),
-                            );
-                            let mut display_clip = self.clip(s).unwrap().clone();
-                            if let (
-                                Selection::Region(track, index),
-                                Some(crate::arranger::Preview::Fade(t, i, edit)),
-                            ) = (s, self.arrange.preview)
-                                && (track, index) == (t, i)
-                            {
-                                edit.apply(&mut display_clip);
-                            }
-                            let beats = display_clip.beats;
-                            let mut step = 1.0;
-                            while waveform_area.width().max(1.0) * ((step / beats) as f32) < 24.0 {
-                                step *= 2.0;
-                            }
-                            let grid = p.with_clip_rect(r);
-                            for tick in 0..=(beats / step).floor() as usize {
-                                let beat = tick as f64 * step;
-                                let x = waveform_area.left()
-                                    + (beat / beats) as f32 * waveform_area.width();
-                                grid.vline(x, waveform_area.y_range(), Stroke::new(1.0_f32, LINE));
-                                if tick == 0 || (waveform_area.right() - x) > 19.0 {
-                                    text(
-                                        &grid,
-                                        pos2(x + 3.0, r.top() + 10.0),
-                                        Align2::LEFT_CENTER,
-                                        format!("{}", beat as usize + 1),
-                                        10.0,
-                                        MUTED,
-                                    );
-                                }
-                            }
-                            self.paint_clip_context(p, waveform_area, s, |beat| {
-                                waveform_area.left() + (beat / beats) as f32 * waveform_area.width()
-                            });
-                            audio_waveform(
-                                p,
-                                waveform_area,
-                                &display_clip,
-                                self.project.tempo,
-                                color,
-                                2.0 * self.arrange.waveform_gain,
-                            );
-                            if self.view == View::Arrangement
-                                && let Selection::Region(track, index) = s
-                                && response.clicked()
-                                && let Some(pos) = response.interact_pointer_pos()
-                            {
-                                let start = self.project.tracks[track].regions[index].start;
-                                let delta = f64::from(
-                                    ((pos.x - waveform_area.left()) / waveform_area.width())
-                                        .clamp(0.0, 1.0),
-                                ) * beats;
-                                self.arrange_select(
-                                    Point {
-                                        track,
-                                        beat: start + delta,
-                                    },
-                                    false,
-                                );
-                                self.arrange.detail = Some(s);
-                            }
-                        }
+                        Source::Audio { .. } => self.audio_editor(ui, s, color),
                     }
                 } else {
                     ui.centered_and_justified(|ui| {
@@ -4400,6 +5558,184 @@ impl Workstation {
         });
     }
 
+    fn audio_editor(&mut self, ui: &mut Ui, selection: Selection, color: Color32) {
+        let mut clip = self.clip(selection).unwrap().clone();
+        let Source::Audio { rate, .. } = clip.source else {
+            return;
+        };
+        if let (Selection::Region(track, index), Some(crate::arranger::Preview::Fade(t, i, edit))) =
+            (selection, self.arrange.preview)
+            && (track, index) == (t, i)
+        {
+            edit.apply(&mut clip);
+        }
+        let id = ui.id().with("waveform-view");
+        let (mut first, mut zoom, mut panning) = ui.ctx().data(|data| {
+            data.get_temp::<(Selection, f64, f64, bool)>(id)
+                .filter(|&(last, ..)| selection == last)
+                .map_or((0.0, 1.0, false), |(_, first, zoom, pan)| {
+                    (first, zoom, pan)
+                })
+        });
+        let duration = clip.beats * clip.unit(self.project.tempo);
+        frame(control_skin::palette(ui.ctx()).panel, 9, 5).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Waveform").size(13.0).strong());
+                if compact(ui, "Fit", false)
+                    .info_tip("Fit waveform to the clip")
+                    .clicked()
+                {
+                    first = 0.0;
+                    zoom = 1.0;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    caption(
+                        ui,
+                        format!("{duration:.2} s · {:.1} kHz", f64::from(rate) / 1000.0),
+                    );
+                });
+            });
+        });
+        let height = (ui
+            .available_height()
+            .min(ui.clip_rect().bottom() - ui.next_widget_position().y)
+            - 4.0)
+            .max(40.0);
+        let (r, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
+        let viewport = Rect::from_min_max(r.min + vec2(27.0, 22.0), r.max - vec2(9.0, 7.0));
+        let width = f64::from(viewport.width().max(1.0));
+        let (mods, wheel, pointer, delta) = ui.input(|input| {
+            (
+                input.modifiers,
+                input.raw_scroll_delta,
+                input.pointer.hover_pos(),
+                input.pointer.delta(),
+            )
+        });
+        let pan_ready = mods.command && mods.alt;
+        if response.drag_started() {
+            panning = pan_ready || response.dragged_by(egui::PointerButton::Middle);
+        }
+        if panning && (response.dragged() || response.drag_stopped()) {
+            first -= f64::from(delta.x) * clip.beats / (width * zoom);
+        }
+        if response.drag_stopped() {
+            panning = false;
+        }
+        if response.hovered() {
+            if pan_ready || panning {
+                ui.ctx().set_cursor_icon(if panning {
+                    egui::CursorIcon::Grabbing
+                } else {
+                    egui::CursorIcon::Grab
+                });
+            } else if mods.command {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomIn);
+            }
+            if mods.command
+                && !pan_ready
+                && let Some(pointer) = pointer
+            {
+                let ratio = (f64::from(pointer.x - viewport.left()) / width).clamp(0.0, 1.0);
+                let anchor = first + ratio * clip.beats / zoom;
+                zoom = (zoom * f64::from((wheel.y * 0.005).exp())).clamp(1.0, 64.0);
+                first = anchor - ratio * clip.beats / zoom;
+            } else if (mods.shift || wheel.x != 0.0) && !pan_ready {
+                let delta = if wheel.x != 0.0 { wheel.x } else { wheel.y };
+                first -= f64::from(delta) * clip.beats / (width * zoom);
+            }
+        }
+        if panning {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        let span = clip.beats / zoom;
+        first = first.clamp(0.0, (clip.beats - span).max(0.0));
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(id, (selection, first, zoom, panning)));
+        let x = |beat: f64| viewport.left() + ((beat - first) * width / span) as f32;
+        let p = ui.painter().with_clip_rect(r.intersect(ui.clip_rect()));
+        p.rect_filled(r, CONTENT_RADIUS, control_skin::palette(ui.ctx()).canvas);
+        for (fraction, label) in [(0.25, "L"), (0.75, "R")] {
+            let y = viewport.top() + viewport.height() * fraction;
+            p.hline(
+                viewport.x_range(),
+                p.round_to_pixel_center(y),
+                Stroke::new(1.0_f32, LINE),
+            );
+            text(
+                &p,
+                pos2(r.left() + 13.0, y),
+                Align2::CENTER_CENTER,
+                label,
+                10.0,
+                MUTED,
+            );
+        }
+        let mut step = 0.25;
+        while step * width / span < 42.0 {
+            step *= 2.0;
+        }
+        let grid = p.with_clip_rect(Rect::from_min_max(
+            pos2(viewport.left(), r.top()),
+            pos2(viewport.right(), viewport.bottom()),
+        ));
+        let first_tick = (first / step).ceil() as usize;
+        let last_tick = ((first + span) / step).floor() as usize;
+        for tick in first_tick..=last_tick {
+            let beat = tick as f64 * step;
+            let at = x(beat);
+            grid.vline(at, viewport.y_range(), Stroke::new(1.0_f32, LINE));
+            if at < viewport.right() - 24.0 {
+                let sixteenths = (beat * 4.0).floor() as usize;
+                text(
+                    &grid,
+                    pos2(at + 3.0, r.top() + 10.0),
+                    Align2::LEFT_CENTER,
+                    format!(
+                        "{}.{}.{}",
+                        sixteenths / 16 + 1,
+                        sixteenths / 4 % 4 + 1,
+                        sixteenths % 4 + 1
+                    ),
+                    10.0,
+                    MUTED,
+                );
+            }
+        }
+        self.paint_clip_context(&grid, viewport, selection, x);
+        let full = Rect::from_min_max(
+            pos2(x(0.0), viewport.top()),
+            pos2(x(clip.beats), viewport.bottom()),
+        );
+        audio_waveform(
+            &p.with_clip_rect(viewport),
+            full,
+            &clip,
+            self.project.tempo,
+            color,
+            self.arrange.waveform_gain,
+        );
+        if !pan_ready
+            && response.clicked()
+            && self.view == View::Arrangement
+            && let Selection::Region(track, index) = selection
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            let start = self.project.tracks[track].regions[index].start;
+            let beat = (first + f64::from(pointer.x - viewport.left()) * span / width)
+                .clamp(0.0, clip.beats);
+            self.arrange_select(
+                Point {
+                    track,
+                    beat: start + beat,
+                },
+                false,
+            );
+            self.arrange.detail = Some(selection);
+        }
+    }
+
     fn reverse_audio_clip(&mut self, selection: Selection) {
         let Some(clip) = self.clip(selection) else {
             return;
@@ -4410,7 +5746,7 @@ impl Workstation {
         let rate = *rate;
         let offset = (frames.len() as f64 / f64::from(rate)
             - clip.offset
-            - clip.beats * clip.unit(self.project.tempo))
+            - clip.beats * clip.source_unit(self.project.tempo))
         .max(0.0);
         let reversed = std::sync::Arc::new(frames.iter().rev().copied().collect());
         self.edit();
@@ -4474,104 +5810,10 @@ impl Workstation {
     }
 
     fn inspector(&mut self, ui: &mut Ui, selection: Selection) {
-        let clip = self.clip(selection).unwrap();
-        if matches!(clip.source, Source::Midi(_)) {
+        if matches!(self.clip(selection).unwrap().source, Source::Midi(_)) {
             self.midi_inspector(ui, selection);
-            return;
-        }
-        let mut name = clip.name.clone();
-        let unit = clip.unit(self.project.tempo);
-        let start = clip.offset;
-        let end = start + clip.beats * unit;
-        let Source::Audio { frames, rate } = &clip.source else {
-            return;
-        };
-        let source_end = (frames.len() as f64 / f64::from(*rate)).max(end);
-        let minimum = unit * crate::project::MIN_BEATS;
-        let max_length = match selection {
-            Selection::Region(track, index) => {
-                (MAX_BEAT - self.project.tracks[track].regions[index].start) * unit
-            }
-            Selection::Slot(..) => MAX_BEAT * unit,
-        };
-        let color = track_color(self.project.tracks[selection.track()].color);
-        let instrument = self.project.tracks[selection.track()].instrument;
-        ui.horizontal(|ui| {
-            let (icon, _) = ui.allocate_exact_size(vec2(23.0, 23.0), Sense::hover());
-            track_icon(ui.painter(), icon.center(), instrument, color);
-            ui.label(RichText::new("Audio Clip").size(14.0).strong());
-        });
-        ui.add_space(3.0);
-        let name_response = ui.add(
-            egui::TextEdit::singleline(&mut name)
-                .desired_width(159.0)
-                .char_limit(80),
-        );
-        if self.view == View::Arrangement && std::mem::take(&mut self.arrange.rename) {
-            name_response.request_focus();
-        }
-        if name_response.changed() {
-            self.gesture();
-            self.clip_mut(selection).unwrap().name = name;
-        }
-        ui.add_space(5.0);
-        caption(ui, "SOURCE REGION");
-        let (mut new_start, mut new_end) = (start, end);
-        egui::Grid::new(("audio-region", selection.track()))
-            .num_columns(2)
-            .show(ui, |ui| {
-                ui.label("Start");
-                ui.add(
-                    egui::DragValue::new(&mut new_start)
-                        .range((end - max_length).max(0.0)..=(end - minimum).max(0.0))
-                        .speed(0.005)
-                        .fixed_decimals(3)
-                        .suffix(" s"),
-                );
-                ui.end_row();
-                ui.label("End");
-                ui.add(
-                    egui::DragValue::new(&mut new_end)
-                        .range(start + minimum..=source_end.min(start + max_length))
-                        .speed(0.005)
-                        .fixed_decimals(3)
-                        .suffix(" s"),
-                );
-                ui.end_row();
-            });
-        if new_start != start || new_end != end {
-            self.gesture();
-            let clip = self.clip_mut(selection).unwrap();
-            clip.fade_in_elapsed = (clip.fade_in_elapsed + new_start - start).max(0.0);
-            clip.fade_out_elapsed = (clip.fade_out_elapsed + end - new_end).max(0.0);
-            clip.offset = new_start;
-            clip.beats = ((new_end - new_start) / unit).max(crate::project::MIN_BEATS);
-        }
-        if let Selection::Region(t, r) = selection {
-            let start = self.project.tracks[t].regions[r].start;
-            mono(
-                ui,
-                format!(
-                    "START  {}.{}",
-                    start as usize / 4 + 1,
-                    start as usize % 4 + 1
-                ),
-                10.0,
-                MUTED,
-            );
-        }
-        ui.add_space(7.0);
-        ui.separator();
-        let label = if matches!(selection, Selection::Region(..)) {
-            "Copy to Session"
         } else {
-            "Copy to Arrangement"
-        };
-        if compact(ui, label, false).clicked() {
-            self.transfer(selection);
-        }
-        if compact(ui, "Duplicate", false).clicked() {
-            self.duplicate_clip();
+            self.audio_inspector(ui, selection);
         }
     }
 
@@ -4649,7 +5891,7 @@ impl Workstation {
                 apply = ui
                     .add_enabled(
                         settings.starts || settings.ends,
-                        egui::Button::new("Quantize"),
+                        centered_button(egui::Button::new("Quantize")),
                     )
                     .clicked();
             });
@@ -4697,7 +5939,7 @@ impl Workstation {
                     if self.midi.snap { &display } else { "Free" },
                     self.midi.snap,
                 )
-                .on_hover_text("Piano roll grid and snap");
+                .info_tip("Piano roll grid and snap");
                 egui::Popup::menu(&grid).show(|ui| {
                     if ui.checkbox(&mut self.midi.snap, "Snap").changed() {
                         ui.close();
@@ -4758,8 +6000,8 @@ impl Workstation {
                         compact(ui, "Scale", self.midi_scale().is_some())
                     })
                     .inner
-                    .on_hover_text(&scale_tip)
-                    .on_disabled_hover_text(&scale_tip)
+                    .info_tip(&scale_tip)
+                    .disabled_info_tip(&scale_tip)
                     .clicked()
                 {
                     self.midi.toggle_scale_fold();
@@ -4837,11 +6079,11 @@ impl Workstation {
         }
         let top = 21.0;
         let velocity_height_id = egui::Id::new("midi-velocity-height");
-        let velocity_limits = 26.0..=(r.height() - top - 66.0).max(26.0);
-        let rail = if self.midi.velocity_lane && r.height() >= 115.0 {
+        let velocity_limits = 28.0..=(r.height() - top - 82.0).max(28.0);
+        let rail = if self.midi.velocity_lane && r.height() >= top + 82.0 + 28.0 {
             ui.ctx()
                 .data(|data| data.get_temp::<f32>(velocity_height_id))
-                .unwrap_or_else(|| (r.height() * 0.24).clamp(31.0, 74.0))
+                .unwrap_or(62.0)
                 .clamp(*velocity_limits.start(), *velocity_limits.end())
         } else {
             0.0
@@ -5071,7 +6313,7 @@ impl Workstation {
                 &p,
                 pos2(r.left() + 8.0, velocity_rect.center().y),
                 Align2::LEFT_CENTER,
-                "VEL",
+                "Vel",
                 10.0,
                 MUTED,
             );
@@ -5385,12 +6627,23 @@ impl Workstation {
             self.midi_audition(selection.track(), pitch, velocity);
         }
         if rail > 0.0 {
+            let close = Rect::from_center_size(
+                pos2(grid.left() - 17.0, velocity_rect.center().y),
+                vec2(20.0, 20.0),
+            );
+            if ui
+                .put(close, centered_button(egui::Button::new("×").frame(false)))
+                .info_tip("Hide velocity lane")
+                .clicked()
+            {
+                self.midi.velocity_lane = false;
+            }
             resize_vertical_section(
                 ui,
                 velocity_height_id,
                 Rect::from_min_max(
-                    pos2(r.left(), velocity_rect.top() - 3.0),
-                    pos2(r.right(), velocity_rect.top() + 3.0),
+                    pos2(r.left(), velocity_rect.top() - 4.0),
+                    pos2(r.right(), velocity_rect.top() + 4.0),
                 ),
                 rail,
                 velocity_limits,
@@ -5404,8 +6657,173 @@ impl Workstation {
 #[cfg(test)]
 mod workspace_tests {
     use super::*;
+
+    #[test]
+    fn audio_waveform_preserves_stereo_lanes_and_signal_polarity() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(100.0, 80.0));
+        let clip = Clip::new(
+            "Stereo waveform".into(),
+            2.0,
+            Source::Audio {
+                frames: std::sync::Arc::new(vec![[0.5, -0.25]; 48_001]),
+                rate: 48_000,
+            },
+        );
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                audio_waveform(ui.painter(), rect, &clip, 120.0, MINT, 1.0);
+            });
+        });
+        let lines: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                if let egui::Shape::LineSegment { points, stroke } = &shape.shape
+                    && stroke.color == MINT
+                {
+                    return Some(points[0].y);
+                }
+                None
+            })
+            .collect();
+        assert_eq!(lines.len(), 200);
+        assert!(lines.iter().all(|&y| y == 30.0 || y == 85.0));
+        assert_eq!(lines.iter().filter(|&&y| y == 30.0).count(), 100);
+    }
     use crate::project::Project;
     use egui::{Event, Modifiers, PointerButton, RawInput};
+
+    #[test]
+    fn every_builtin_device_fits_its_parameter_names_and_values_at_minimum_rack_height() {
+        let ctx = Context::default();
+        let mut app = Workstation::with_project(Project::demo(), None, String::new());
+        for &device in crate::core_library::DEVICES
+            .iter()
+            .filter(|device| device.id != crate::core_library::eq12::KEY)
+            .filter(|device| crate::matrix::kind(device.id).is_none())
+        {
+            app.project.effects = vec![device.make(0)];
+            let count = app.project.effects[0].controls.len();
+            let pages = if count > 6 {
+                count.div_ceil(STOCK_PAGE_SIZE)
+            } else {
+                1
+            };
+            for page in 0..pages {
+                let output = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.0, rack::TALL))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(Frame::NONE)
+                            .show(ctx, |ui| {
+                                let effect_ui = ui.id().with(egui::Id::new(("effect", 0_usize)));
+                                ctx.data_mut(|data| {
+                                    data.insert_temp(
+                                        effect_ui.with(("stock-page", device.id, 0_usize)),
+                                        page,
+                                    )
+                                });
+                                app.effect_device(ui, 0, 0, &[0], true);
+                            });
+                    },
+                );
+                let start = page * STOCK_PAGE_SIZE;
+                let end = if pages > 1 {
+                    (start + STOCK_PAGE_SIZE).min(count)
+                } else {
+                    count
+                };
+                for i in start..end {
+                    let control = &app.project.effects[0].controls[i];
+                    for label in [
+                        control.name.clone(),
+                        device.format(control.id, control.value),
+                    ] {
+                        assert!(
+                            output.shapes.iter().any(|entry| {
+                                if let egui::Shape::Text(text) = &entry.shape {
+                                    text.galley.job.text == label
+                                        && entry
+                                            .clip_rect
+                                            .expand(0.01)
+                                            .contains_rect(text.visual_bounding_rect())
+                                } else {
+                                    false
+                                }
+                            }),
+                            "{} page {} must fit {}",
+                            device.name,
+                            page + 1,
+                            label
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn velocity_lane_can_be_resized_and_closed_at_its_edge() {
+        let ctx = Context::default();
+        let mut app = Workstation::with_project(Project::demo(), None, String::new());
+        assert!(!app.midi.velocity_lane);
+        app.midi.velocity_lane = true;
+        let selection = Selection::Region(0, 0);
+        app.select(selection);
+        let run = |app: &mut Workstation, events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 510.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            app.piano_roll(ui, selection, BLUE);
+                        });
+                },
+            )
+        };
+        let _ = run(&mut app, vec![]);
+        let bounds = app.midi.bounds.unwrap();
+        let from = pos2(bounds.center().x, bounds.bottom() - 62.0);
+        let to = from - vec2(0.0, 48.0);
+        let click = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let hovered = run(&mut app, vec![Event::PointerMoved(from)]);
+        assert_eq!(
+            hovered.platform_output.cursor_icon,
+            egui::CursorIcon::ResizeVertical
+        );
+        let _ = run(&mut app, vec![click(from, true)]);
+        let _ = run(&mut app, vec![Event::PointerMoved(to)]);
+        let _ = run(&mut app, vec![click(to, false)]);
+        let _ = run(&mut app, vec![]);
+        let height = ctx
+            .data(|data| data.get_temp::<f32>(egui::Id::new("midi-velocity-height")))
+            .unwrap();
+        assert!((height - 110.0).abs() < 1.0);
+        let close = pos2(
+            bounds.left() + piano::WIDTH - 17.0,
+            bounds.bottom() - height * 0.5,
+        );
+        let _ = run(
+            &mut app,
+            vec![Event::PointerMoved(close), click(close, true)],
+        );
+        let _ = run(&mut app, vec![click(close, false)]);
+        assert!(!app.midi.velocity_lane);
+    }
 
     #[test]
     fn clicking_the_mixer_name_field_renames_the_track_and_supports_undo() {
@@ -5457,6 +6875,183 @@ mod workspace_tests {
     }
 
     #[test]
+    fn compact_utility_reserves_space_before_mixer_readouts_are_painted() {
+        let ctx = Context::default();
+        let mut app = Workstation::with_project(Project::demo(), None, String::new());
+        let mut saw_readouts = false;
+        let mut saw_hidden_readouts = false;
+        for height in (134..=192).rev() {
+            let strip = Rect::from_min_size(Pos2::ZERO, vec2(172.0, height as f32));
+            let output = ctx.run(
+                RawInput {
+                    screen_rect: Some(strip),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| app.session_mixer_card(ui, 0, strip));
+                },
+            );
+            let bounds = |label| {
+                output.shapes.iter().find_map(|item| {
+                    if let egui::Shape::Text(text) = &item.shape
+                        && text.galley.text() == label
+                    {
+                        return Some(text.galley.mesh_bounds.translate(text.pos.to_vec2()));
+                    }
+                    None
+                })
+            };
+            let utility = bounds("Utility").expect("compact utility at short strip height");
+            let mute = bounds("M").expect("mute button");
+            assert!(utility.top() - mute.bottom() >= 7.0, "height {height}");
+            if let Some(peak) = bounds("Peak") {
+                saw_readouts = true;
+                assert!(peak.top() - utility.bottom() >= 9.0, "height {height}");
+                assert!(bounds("RMS").is_some());
+            } else {
+                saw_hidden_readouts = true;
+                assert!(bounds("RMS").is_none());
+            }
+        }
+        assert!(saw_readouts && saw_hidden_readouts);
+    }
+
+    #[test]
+    fn polarity_toggles_from_the_mute_solo_row_in_a_short_strip() {
+        let ctx = Context::default();
+        let mut app = Workstation::with_project(Project::demo(), None, String::new());
+        let strip = Rect::from_min_size(Pos2::ZERO, vec2(172.0, 150.0));
+        let pos = pos2(151.0, 73.0);
+        let frame = |app: &mut Workstation, events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(strip),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| app.session_mixer_card(ui, 0, strip));
+                },
+            );
+        };
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![Event::PointerMoved(pos), button(true)]);
+        frame(&mut app, vec![button(false)]);
+        let utility = app.mixer_utility_index(0).unwrap();
+        assert!(
+            crate::channel_strip::Settings::read(Some(&app.project.effects[utility]), None)
+                .polarity
+        );
+        assert!(!app.project.tracks[0].mute && !app.project.tracks[0].solo);
+    }
+
+    #[test]
+    fn session_utility_knob_edits_the_same_trim_parameter_as_the_value_field() {
+        let ctx = Context::default();
+        let strip = Rect::from_min_size(Pos2::ZERO, vec2(172.0, 278.0));
+        let mut app = Workstation::with_project(Project::demo(), None, String::new());
+        let frame = |app: &mut Workstation, events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(strip),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| app.session_mixer_card(ui, 0, strip));
+                },
+            );
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let start = pos2(94.0, 117.0);
+        let end = start - vec2(0.0, 16.0);
+        frame(&mut app, vec![]);
+        frame(
+            &mut app,
+            vec![Event::PointerMoved(start), button(start, true)],
+        );
+        frame(&mut app, vec![Event::PointerMoved(end)]);
+        frame(&mut app, vec![button(end, false)]);
+        let index = app.mixer_utility_index(0).unwrap();
+        let settings =
+            crate::channel_strip::Settings::read(Some(&app.project.effects[index]), None);
+        assert!((settings.trim - 5.376).abs() < 0.01);
+        assert_eq!(settings.width, 100.0);
+        assert_eq!(settings.delay, 0.0);
+    }
+
+    #[test]
+    fn session_master_uses_the_same_monitor_state_and_requires_reference_audio_for_ab() {
+        let ctx = Context::default();
+        let mut app = Workstation::with_project(Project::demo(), None, String::new());
+        let strip = Rect::from_min_size(Pos2::ZERO, vec2(172.0, 278.0));
+        let frame = |app: &mut Workstation, events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(strip),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| app.session_mixer_card(ui, MASTER_CHANNEL, strip));
+                },
+            );
+        };
+        let click = |app: &mut Workstation, x, y| {
+            let pos = pos2(x, y);
+            let button = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            frame(app, vec![Event::PointerMoved(pos), button(true)]);
+            frame(app, vec![button(false)]);
+        };
+        frame(&mut app, vec![]);
+        click(&mut app, 103.0, 89.0);
+        click(&mut app, 146.0, 89.0);
+        click(&mut app, 146.0, 109.0);
+        assert!(app.monitor_dim && app.monitor_mono);
+        assert!(!app.reference_b && !app.reference_visible);
+        app.project
+            .reference
+            .clips
+            .push(crate::project::ReferenceAudio {
+                name: "Reference".into(),
+                start: 0.0,
+                frames: std::sync::Arc::new(vec![[0.0; 2]; 16]),
+                rate: 48_000,
+                offset: 0,
+                length: 16,
+            });
+        frame(&mut app, vec![]);
+        click(&mut app, 146.0, 109.0);
+        assert!(app.reference_b);
+        click(&mut app, 103.0, 109.0);
+        assert!(!app.reference_b && !app.reference_visible);
+    }
+
+    #[test]
     fn vertical_divider_keeps_the_released_height() {
         let ctx = Context::default();
         let id = egui::Id::new("resizable-test-section");
@@ -5502,10 +7097,17 @@ mod workspace_tests {
                 .effects
                 .push(crate::core_library::DEVICES[index].make(MASTER_CHANNEL));
         }
+        let expected_widths = app
+            .project
+            .effects
+            .iter()
+            .map(|effect| rack::Width::Controls(effect.controls.len()).points())
+            .chain(std::iter::once(rack::Width::MasterMeter.points()))
+            .collect::<Vec<_>>();
         let run = |app: &mut Workstation, events| {
             ctx.run(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 268.0))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1700.0, 268.0))),
                     events,
                     ..Default::default()
                 },
@@ -5524,7 +7126,7 @@ mod workspace_tests {
             .iter()
             .filter_map(|shape| match &shape.shape {
                 egui::Shape::Rect(card)
-                    if card.rect.width() == rack::Width::Standard.points()
+                    if expected_widths.contains(&card.rect.width())
                         && card.rect.height() > 100.0 =>
                 {
                     Some(card.rect)
@@ -5533,7 +7135,10 @@ mod workspace_tests {
             })
             .collect::<Vec<_>>();
         cards.dedup();
-        assert_eq!(cards.len(), 4);
+        assert_eq!(
+            cards.iter().map(|card| card.width()).collect::<Vec<_>>(),
+            expected_widths
+        );
         assert!(
             cards
                 .iter()
@@ -5716,7 +7321,7 @@ mod workspace_tests {
         let _ = run(&mut app, vec![]);
         let top = boundary.get();
         let from = pos2(500.0, top + 3.0);
-        let to = from - vec2(0.0, 34.0);
+        let to = from - vec2(0.0, 220.0);
         let button = |pos, pressed| Event::PointerButton {
             pos,
             button: PointerButton::Primary,
@@ -5744,7 +7349,7 @@ mod workspace_tests {
         }
         let _ = run(&mut app, vec![button(to, false)]);
         let _ = run(&mut app, vec![]);
-        assert!((boundary.get() - (top - 34.0)).abs() < 1.5);
+        assert!((boundary.get() - (top - 220.0)).abs() < 1.5);
     }
 
     #[test]

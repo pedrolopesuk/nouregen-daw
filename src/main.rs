@@ -4,12 +4,14 @@ mod app;
 mod arranger;
 mod assistant;
 mod browser;
+mod channel_strip;
 mod core_library;
 mod demo;
 mod drum_samples;
 mod effects;
 mod engine;
 mod input;
+mod matrix;
 mod midi_editor;
 mod midi_file;
 #[cfg(windows)]
@@ -31,7 +33,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native(
-        "Tandem",
+        "Nouregen",
         options,
         Box::new(|context| {
             app::theme(&context.egui_ctx);

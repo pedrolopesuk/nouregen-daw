@@ -459,6 +459,21 @@ impl Palette {
         self.theme != WorkspaceTheme::Dark
     }
 
+    pub(super) fn session_selection(self, fill: Color32, selected: bool) -> Color32 {
+        if selected {
+            fill.lerp_to_gamma(
+                if self.bright() {
+                    Color32::BLACK
+                } else {
+                    Color32::WHITE
+                },
+                0.085,
+            )
+        } else {
+            fill
+        }
+    }
+
     pub fn grid_ink(self, alpha: u8) -> Color32 {
         if self.bright() {
             Color32::from_black_alpha(alpha)
@@ -896,6 +911,39 @@ pub(super) fn draw_knob(
     accent: Color32,
     active: bool,
 ) {
+    draw_knob_scale(p, center, position, scale, accent, active, None);
+}
+
+pub(super) const VOLUME_UNITY: f32 = 13.0 / 18.0;
+
+pub(super) fn draw_volume_knob(
+    p: &Painter,
+    center: Pos2,
+    position: f32,
+    scale: f32,
+    accent: Color32,
+    active: bool,
+) {
+    draw_knob_scale(
+        p,
+        center,
+        position,
+        scale,
+        accent,
+        active,
+        Some(VOLUME_UNITY),
+    );
+}
+
+fn draw_knob_scale(
+    p: &Painter,
+    center: Pos2,
+    position: f32,
+    scale: f32,
+    accent: Color32,
+    active: bool,
+    unity: Option<f32>,
+) {
     use std::f32::consts::{PI, TAU};
     let skin = skin(p.ctx());
     let material = skin.rotary;
@@ -907,6 +955,16 @@ pub(super) fn draw_knob(
     let start = PI * 0.75;
     let sweep = PI * 1.5;
     let angle = start + position * sweep;
+    if let Some(unity) = unity {
+        for (fraction, inner, ink) in [(0.0, 18.5, MUTED), (unity, 17.0, TEXT), (1.0, 18.5, MUTED)]
+        {
+            let ray = polar(start + fraction * sweep);
+            p.line_segment(
+                [center + ray * inner, center + ray * 20.5],
+                Stroke::new(1.0_f32, ink),
+            );
+        }
+    }
     if material.rendering == Rendering::Flat {
         let arc = |fraction: f32| {
             let points: Vec<_> = (0..=40)
@@ -933,7 +991,7 @@ pub(super) fn draw_knob(
         return;
     }
     if material.rendering == Rendering::Hardware {
-        for tick in 0..=8 {
+        for tick in (0..=8).filter(|_| unity.is_none()) {
             let radial = polar(start + sweep * tick as f32 / 8.0);
             let major = tick % 4 == 0;
             p.line_segment(
@@ -952,7 +1010,7 @@ pub(super) fn draw_knob(
     }
     let tick_count = if scale > 0.75 { 10 } else { 4 };
     let vintage = material.pointer.is_some();
-    for tick in 0..=tick_count {
+    for tick in (0..=tick_count).filter(|_| unity.is_none()) {
         let fraction = tick as f32 / tick_count as f32;
         let radial = polar(start + fraction * sweep);
         let major = tick % (tick_count / 2) == 0;
@@ -1310,6 +1368,18 @@ pub(super) fn draw_fader(
     }
 }
 
+pub(super) fn centered_label(p: &Painter, rect: Rect, label: &str, size: f32, color: Color32) {
+    let color = palette(p.ctx()).ink(color);
+    let galley = p.layout_no_wrap(label.to_owned(), FontId::proportional(size), color);
+    if galley.mesh_bounds.is_positive() {
+        p.galley(
+            rect.center() - galley.mesh_bounds.center().to_vec2(),
+            galley,
+            color,
+        );
+    }
+}
+
 pub(super) fn draw_switch(
     ui: &Ui,
     rect: Rect,
@@ -1355,14 +1425,7 @@ pub(super) fn draw_switch(
         if response.has_focus() {
             p.rect_stroke(rect, 4, Stroke::new(1.0_f32, BLUE), StrokeKind::Inside);
         }
-        text(
-            p,
-            cap.center(),
-            Align2::CENTER_CENTER,
-            label,
-            11.5,
-            Color32::from_rgb(14, 21, 25),
-        );
+        centered_label(p, cap, label, 12.0, Color32::from_rgb(14, 21, 25));
         return;
     }
     p.rect_filled(
@@ -1400,12 +1463,11 @@ pub(super) fn draw_switch(
         1,
         WELL.lerp_to_gamma(ink, lit),
     );
-    text(
+    centered_label(
         p,
-        rect.center() - vec2(0.0, 0.7),
-        Align2::CENTER_CENTER,
+        rect,
         label,
-        10.5,
+        11.5,
         if skin.palette.bright() {
             TEXT
         } else {

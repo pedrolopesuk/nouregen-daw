@@ -7,9 +7,36 @@ use crate::{
 };
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
-const TARGET_LUFS: f64 = -6.0;
 const TRUE_PEAK_LIMIT: f64 = -1.0;
 const REDUCTION_LIMIT: f64 = 4.0;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Target {
+    #[default]
+    Streaming,
+    Loud,
+    Club,
+}
+
+impl Target {
+    pub(crate) const ALL: [Self; 3] = [Self::Streaming, Self::Loud, Self::Club];
+
+    pub(crate) fn lufs(self) -> f64 {
+        match self {
+            Self::Streaming => -12.0,
+            Self::Loud => -8.0,
+            Self::Club => -6.0,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Streaming => "Streaming · −12 LUFS",
+            Self::Loud => "Loud · −8 LUFS",
+            Self::Club => "Club · −6 LUFS",
+        }
+    }
+}
 
 fn device(id: &str) -> Device {
     DEVICES
@@ -61,6 +88,7 @@ mod tests {
         let cancel = AtomicBool::new(false);
         for impulse in [false, true] {
             let mut workspace = test_mix(impulse);
+            workspace.master_target = Target::Club;
             let report = finish(&mut workspace, &cancel).unwrap();
             let final_render = render(&workspace.project, &cancel).unwrap();
             let result = levels(&final_render).unwrap();
@@ -68,9 +96,9 @@ mod tests {
             assert!(report.contains("0 clipped samples"));
             assert!(final_render.reduction_at(1) <= REDUCTION_LIMIT + 0.05);
             if impulse {
-                assert!(result.lufs < TARGET_LUFS - 1.0);
+                assert!(result.lufs < Target::Club.lufs() - 1.0);
             } else {
-                assert!((result.lufs - TARGET_LUFS).abs() < 0.25);
+                assert!((result.lufs - Target::Club.lufs()).abs() < 0.25);
             }
         }
     }
@@ -101,14 +129,17 @@ fn levels(readings: &MixMeasurements) -> Result<MasteringLevels, String> {
 }
 
 pub(super) fn finish(workspace: &mut Workspace, cancel: &AtomicBool) -> Result<String, String> {
-    let pre = levels(&render(&workspace.project, cancel)?)?;
+    let target_lufs = workspace.master_target.lufs();
+    let mut final_readings = render(&workspace.project, cancel)?;
+    let pre = levels(&final_readings)?;
     let before_lufs = pre.lufs;
     let mut draft = workspace.project.clone();
     let mut reduction = 0.0;
     let mut passes = Vec::new();
     let mut final_levels = pre;
+    let mut limiter_drive = None;
 
-    if !verified(&final_levels) || (before_lufs - TARGET_LUFS).abs() > 0.25 {
+    if !verified(&final_levels) || (before_lufs - target_lufs).abs() > 0.25 {
         let fixed_fader_offset = if draft.lane(MASTER, Parameter::Gain).is_empty() {
             // Put constant fader gain before the limiter so its ceiling can use the output headroom.
             let offset = f64::from(draft.master);
@@ -127,7 +158,7 @@ pub(super) fn finish(workspace: &mut Workspace, cancel: &AtomicBool) -> Result<S
         let ceiling = (TRUE_PEAK_LIMIT - 0.2 - greatest_fader_db).clamp(-12.0, 0.0);
         let headroom =
             ceiling + greatest_fader_db - final_levels.pre_clamp_peak.max(final_levels.true_peak);
-        let mut drive = ((TARGET_LUFS - before_lufs).min(headroom + REDUCTION_LIMIT - 0.25)
+        let mut drive = ((target_lufs - before_lufs).min(headroom + REDUCTION_LIMIT - 0.25)
             + fixed_fader_offset)
             .clamp(-24.0, 24.0);
         let drive_index = draft.effects.len();
@@ -138,14 +169,14 @@ pub(super) fn finish(workspace: &mut Workspace, cancel: &AtomicBool) -> Result<S
         limiter.controls[1].value = (ceiling + 12.0) / 12.0;
         limiter.controls[2].value = (95.0 - 20.0) / 480.0;
         draft.effects.push(limiter);
-        let readings = render(&draft, cancel)?;
-        final_levels = levels(&readings)?;
-        reduction = readings.reduction_at(limiter_index);
+        final_readings = render(&draft, cancel)?;
+        final_levels = levels(&final_readings)?;
+        reduction = final_readings.reduction_at(limiter_index);
 
         let correction = if reduction > REDUCTION_LIMIT {
             REDUCTION_LIMIT - reduction - 0.2
-        } else if final_levels.lufs < TARGET_LUFS - 0.25 {
-            (TARGET_LUFS - final_levels.lufs).min((REDUCTION_LIMIT - reduction - 0.3).max(0.0))
+        } else if final_levels.lufs < target_lufs - 0.25 {
+            (target_lufs - final_levels.lufs).min((REDUCTION_LIMIT - reduction - 0.3).max(0.0))
         } else {
             0.0
         };
@@ -158,15 +189,17 @@ pub(super) fn finish(workspace: &mut Workspace, cancel: &AtomicBool) -> Result<S
                 drive = corrected;
                 reduction = candidate_reduction;
                 final_levels = levels(&candidate)?;
+                final_readings = candidate;
             } else {
                 draft.effects[drive_index] = trim(drive, "Boot Master Drive");
                 // A stateful plug-in can render differently on a subsequent pass.
-                let restored = render(&draft, cancel)?;
-                reduction = restored.reduction_at(limiter_index);
-                final_levels = levels(&restored)?;
+                final_readings = render(&draft, cancel)?;
+                reduction = final_readings.reduction_at(limiter_index);
+                final_levels = levels(&final_readings)?;
             }
         }
         let added_drive = drive - fixed_fader_offset;
+        limiter_drive = Some((drive_index, limiter_index, drive));
         passes.push(format!(
             "Mastered with {added_drive:+.1} dB of added drive and up to {reduction:.2} dB of limiting"
         ));
@@ -176,11 +209,40 @@ pub(super) fn finish(workspace: &mut Workspace, cancel: &AtomicBool) -> Result<S
         let peak = final_levels.true_peak.max(final_levels.pre_clamp_peak);
         let adjustment = (TRUE_PEAK_LIMIT - 0.1 - peak).min(-0.1);
         draft.effects.push(trim(adjustment, "Boot Output Trim"));
-        final_levels = levels(&render(&draft, cancel)?)?;
+        final_readings = render(&draft, cancel)?;
+        final_levels = levels(&final_readings)?;
         passes.push(format!(
             "Trimmed the master output by {:.2} dB for true-peak headroom",
             -adjustment
         ));
+    }
+    if let Some((drive_index, limiter_index, drive)) = limiter_drive
+        && final_levels.lufs < target_lufs - 0.25
+    {
+        let increase = (target_lufs - final_levels.lufs).min(REDUCTION_LIMIT - reduction - 0.15);
+        if increase >= 0.25 {
+            draft.effects[drive_index] = trim(drive + increase, "Boot Master Drive");
+            let candidate = render(&draft, cancel)?;
+            let candidate_levels = levels(&candidate)?;
+            let candidate_reduction = candidate.reduction_at(limiter_index);
+            if verified(&candidate_levels)
+                && candidate_reduction <= REDUCTION_LIMIT
+                && (target_lufs - candidate_levels.lufs).abs()
+                    < (target_lufs - final_levels.lufs).abs()
+            {
+                reduction = candidate_reduction;
+                final_levels = candidate_levels;
+                final_readings = candidate;
+                passes.push(format!(
+                    "Added {increase:.2} dB of drive after true-peak verification"
+                ));
+            } else {
+                draft.effects[drive_index] = trim(drive, "Boot Master Drive");
+            }
+        }
+    }
+    if reduction > REDUCTION_LIMIT + 0.05 {
+        return Err("The Boot master exceeded its 4 dB limiter reduction budget. Rebalance the mix and build again.".into());
     }
     if !verified(&final_levels) || !draft.validate() {
         return Err(
@@ -190,13 +252,14 @@ pub(super) fn finish(workspace: &mut Workspace, cancel: &AtomicBool) -> Result<S
 
     workspace.project = draft;
     workspace.changes.extend(passes);
-    let target = if (final_levels.lufs - TARGET_LUFS).abs() <= 0.25 {
-        "The render reached the −6 LUFS target."
+    let target = if (final_levels.lufs - target_lufs).abs() <= 0.25 {
+        "Target reached."
     } else {
-        "The report shows the measured loudness with the mastering limits applied."
+        "The render missed the target within the −1 dBTP ceiling and 4 dB limiter-reduction budget."
     };
+    let quality = final_readings.master_quality_report();
     Ok(format!(
-        "**Verified master**\n\n- Before mastering: {before_lufs:.2} LUFS integrated\n- Final render: {:.2} LUFS integrated, {:.2} dBTP, {} clipped samples\n- Boot limiter peak gain reduction: {:.2} dB\n\n{target}",
+        "**Verified master**\n\n- Target: {target_lufs:.0} LUFS integrated\n- Before mastering: {before_lufs:.2} LUFS integrated\n- Final render: {:.2} LUFS integrated, {:.2} dBTP, {} clipped samples\n- Boot limiter peak gain reduction: {:.2} dB\n{quality}\n\n{target}",
         final_levels.lufs, final_levels.true_peak, final_levels.clipped_samples, reduction,
     ))
 }

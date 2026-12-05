@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
 
 const MAX_OPERATIONS: usize = 96;
+const MAX_BOOT_OPERATIONS: usize = 384;
 const REGION_PAGE: usize = 48;
 const ARRANGEMENT_PAGE: usize = 96;
 const NOTE_PAGE: usize = 128;
@@ -77,8 +78,10 @@ impl ClipRef {
 
 pub(super) struct Workspace {
     pub(super) project: Project,
+    pub(super) master_target: super::MasterTarget,
     pub(super) context: Value,
     pub(super) changes: Vec<String>,
+    operation_limit: usize,
 }
 
 impl Workspace {
@@ -87,8 +90,10 @@ impl Workspace {
         project.name = "Boot Draft".into();
         Self {
             project,
+            master_target: super::MasterTarget::default(),
             context: json!({"view": "arrangement", "edit_beat": 0, "channel": null}),
             changes: Vec::new(),
+            operation_limit: MAX_BOOT_OPERATIONS,
         }
     }
 
@@ -139,6 +144,7 @@ impl Workspace {
         });
         Self {
             project: app.project.clone(),
+            master_target: super::MasterTarget::default(),
             context: json!({
                 "view": if app.view == View::Arrangement { "arrangement" } else { "session" },
                 "channel": channel,
@@ -153,6 +159,7 @@ impl Workspace {
                 "midi_grid_step_beats": app.midi.step,
             }),
             changes: Vec::new(),
+            operation_limit: MAX_OPERATIONS,
         }
     }
 
@@ -341,15 +348,11 @@ impl Workspace {
             }
             Inspect::Audio { clip } => {
                 let (_, clip) = clip.get(project).ok_or("Clip reference does not exist")?;
-                let Source::Audio { frames, rate } = &clip.source else {
+                let Source::Audio { rate, .. } = &clip.source else {
                     return Err("Choose an audio clip".into());
                 };
-                let first = (clip.offset * f64::from(*rate)).floor() as usize;
-                let last = ((clip.offset + clip.beats * clip.unit(project.tempo))
-                    * f64::from(*rate))
-                .ceil() as usize;
-                let frames = frames
-                    .get(first..last.min(frames.len()))
+                let frames = clip
+                    .audio_frames(project.tempo)
                     .filter(|slice| !slice.is_empty())
                     .ok_or("Audio region is empty")?;
                 let mut peak = [0.0_f32; 2];
@@ -378,14 +381,27 @@ impl Workspace {
                 }))
             }
             Inspect::Devices { track } => {
+                let track = track
+                    .or_else(|| {
+                        self.context["channel"]
+                            .as_u64()
+                            .and_then(|channel| usize::try_from(channel).ok())
+                            .filter(|&channel| channel < project.tracks.len())
+                    })
+                    .unwrap_or(MASTER);
                 if track != MASTER && track >= project.tracks.len() {
                     return Err("Track index does not exist".into());
                 }
-                Ok(json!({ "devices": device_chain(project, track),
-                    "gain_automation": if track == MASTER { project.lane(track, Parameter::Gain) } else { &[] } }))
+                Ok(
+                    json!({ "track": track, "devices": device_chain(project, track),
+                    "gain_automation": if track == MASTER { project.lane(track, Parameter::Gain) } else { &[] } }),
+                )
             }
+            Inspect::DeviceCatalog { device } => Ok(json!({
+                "devices": device_catalog(device.as_deref())?,
+            })),
             Inspect::Library => Ok(json!({
-                "instruments": ["drums", "bass", "chords", "keys", "acoustic_drums", "analog_drums"],
+                    "instruments": ["drums", "bass", "chords", "keys", "acoustic_drums", "analog_drums", "analog_pulse", "fm_pluck", "dub_organ"],
                 "drum_maps": ([("acoustic_drums", Instrument::AcousticDrums), ("analog_drums", Instrument::AnalogDrums)]
                     .into_iter().map(|(instrument, kit)| {
                         let notes: Vec<_> = crate::drum_samples::mapping(kit).iter().map(|&(pitch, sample)|
@@ -394,15 +410,7 @@ impl Workspace {
                     }).collect::<Vec<_>>()),
                 "samples": core_library::sample_catalog().enumerate().map(|(id, (name, category, pack, seconds))|
                     json!({"id": id, "name": name, "category": category, "pack": pack, "seconds": seconds})).collect::<Vec<_>>(),
-                "devices": DEVICES.iter().enumerate().map(|(id, device)| {
-                    let controls: Vec<_> = device.make(MASTER).controls.into_iter().map(|control| json!({
-                        "id": control.id, "name": control.name, "default": control.value,
-                        "default_display": device.format(control.id, control.value),
-                        "min_display": device.format(control.id, 0.0),
-                        "max_display": device.format(control.id, 1.0),
-                    })).collect();
-                    json!({"id": id, "name": device.name, "midi": device.midi, "parameters": controls})
-                }).collect::<Vec<_>>(),
+                "devices": device_catalog(None)?,
             })),
         }
     }
@@ -442,10 +450,11 @@ impl Workspace {
     pub(super) fn edit(&mut self, args: &str) -> Result<Value, String> {
         let batch: Batch = parse(args)?;
         if batch.operations.is_empty()
-            || self.changes.len() + batch.operations.len() > MAX_OPERATIONS
+            || self.changes.len() + batch.operations.len() > self.operation_limit
         {
             return Err(format!(
-                "Use between 1 and {MAX_OPERATIONS} total operations per message"
+                "Use between 1 and {} total operations per message",
+                self.operation_limit
             ));
         }
         let mut draft = self.project.clone();
@@ -514,6 +523,71 @@ fn describe_clip(reference: ClipRef, start: Option<f64>, clip: &Clip) -> Value {
     })
 }
 
+fn device_catalog(key: Option<&str>) -> Result<Vec<Value>, String> {
+    let key = key
+        .map(|id| {
+            core_library::find(id)
+                .map(|device| device.id)
+                .ok_or("Unknown built-in device key")
+        })
+        .transpose()?;
+    let devices = DEVICES.iter().enumerate()
+        .filter(|(_, device)| key.is_none_or(|key| key == device.id))
+        .map(|(id, device)| {
+            let matrix = crate::matrix::kind(device.id).is_some();
+            let controls: Vec<_> = device.make(MASTER).controls.into_iter()
+                .filter(|control| !matrix || control.id < crate::matrix::CHANNELS && control.id != crate::matrix::CAPTURED)
+                .map(|control| {
+                let (min, max, unit, logarithmic) = device.range(control.id).unwrap();
+                json!({
+                    "id": control.id, "name": control.name, "default": control.value,
+                    "default_display": device.format(control.id, control.value),
+                    "min_display": device.format(control.id, 0.0), "max_display": device.format(control.id, 1.0),
+                    "physical_min": min, "physical_max": max, "unit": unit, "logarithmic": logarithmic,
+                    "choices": device.options(control.id),
+                })
+            }).collect();
+            json!({"id": id, "key": device.id, "name": device.name, "family": device.family,
+                "purpose": device.purpose(), "midi": device.midi, "parameters": controls,
+                "matrix": matrix.then_some(json!({"beta": true, "master_only": true, "placement": "post-track-fader, pre-master inserts",
+                    "channel_controls": {"base": crate::matrix::CHANNELS, "stride": 4, "offsets": {"include":0,"weight_percent":1,"protection_percent":2,"limit_db":3}}}))})
+        }).collect::<Vec<_>>();
+    if devices.is_empty() {
+        return Err("Unknown built-in device key".into());
+    }
+    Ok(devices)
+}
+
+#[cfg(test)]
+#[test]
+fn native_catalog_drives_named_device_edits_and_discrete_controls() {
+    let mut workspace = Workspace::blank_song();
+    let catalog = workspace.inspect(r#"{"kind":"device_catalog"}"#).unwrap();
+    assert_eq!(catalog["devices"].as_array().unwrap().len(), DEVICES.len());
+    let eq = workspace
+        .inspect(r#"{"kind":"device_catalog","device":"eq-eight"}"#)
+        .unwrap();
+    let parameters = eq["devices"][0]["parameters"].as_array().unwrap();
+    assert_eq!(parameters.len(), crate::core_library::eq12::OVERSAMPLE + 1);
+    assert_eq!(parameters[0]["choices"][4], "Low cut 12");
+    assert_eq!(parameters[1]["unit"], "Hz");
+    let edits = json!({"operations":[
+        {"op":"add_device","track":MASTER,"device":"eq-eight","controls":[
+            {"id":0,"choice":"Low cut 12"},{"id":1,"physical_value":125.0}
+        ]},
+        {"op":"add_device","track":MASTER,"device":"spectral-soother","controls":[
+            {"id":1,"physical_value":4.0},{"id":7,"choice":"Output"}
+        ]},
+        {"op":"add_device","track":MASTER,"device":"resonance-reducer"}
+    ]});
+    workspace.edit(&edits.to_string()).unwrap();
+    let chain = device_chain(&workspace.project, MASTER);
+    assert_eq!(chain[0]["parameters"][0]["display"], "Low cut 12");
+    assert_eq!(chain[0]["parameters"][1]["display"], "125.0 Hz");
+    assert_eq!(chain[1]["parameters"][1]["display"], "4.0 dB");
+    assert_eq!(chain[2]["key"], "resonance-reducer");
+}
+
 fn device_chain(project: &Project, track: usize) -> Vec<Value> {
     project
         .effects
@@ -521,10 +595,14 @@ fn device_chain(project: &Project, track: usize) -> Vec<Value> {
         .enumerate()
         .filter(|(_, effect)| effect.target == track)
         .map(|(index, effect)| {
+            let stock = core_library::identify(effect);
             json!({
                 "index": index, "name": effect.name, "enabled": effect.enabled,
+                "key": stock.map(|device| device.id), "purpose": stock.map(|device| device.purpose()),
+                "automation": effect.automation,
                 "parameters": effect.controls.iter().map(|control| json!({
                     "id": control.id, "name": control.name, "value": control.value,
+                    "display": stock.map(|device| device.format(control.id, control.value)),
                 })).collect::<Vec<_>>(),
             })
         })
@@ -537,6 +615,9 @@ enum Inspect {
     Overview,
     Selection,
     Library,
+    DeviceCatalog {
+        device: Option<String>,
+    },
     Spatial,
     Structure {
         offset: Option<usize>,
@@ -556,7 +637,7 @@ enum Inspect {
         clip: ClipRef,
     },
     Devices {
-        track: usize,
+        track: Option<usize>,
     },
 }
 
@@ -576,6 +657,9 @@ enum Voice {
     Audio,
     AcousticDrums,
     AnalogDrums,
+    AnalogPulse,
+    FmPluck,
+    DubOrgan,
 }
 
 impl Voice {
@@ -588,6 +672,9 @@ impl Voice {
             Self::Audio => None,
             Self::AcousticDrums => Some(Instrument::AcousticDrums),
             Self::AnalogDrums => Some(Instrument::AnalogDrums),
+            Self::AnalogPulse => Some(Instrument::AnalogPulse),
+            Self::FmPluck => Some(Instrument::FmPluck),
+            Self::DubOrgan => Some(Instrument::DubOrgan),
         }
     }
 }
@@ -605,7 +692,16 @@ struct Placement {
 #[serde(deny_unknown_fields)]
 struct ControlValue {
     id: u32,
-    value: f64,
+    value: Option<f64>,
+    physical_value: Option<f64>,
+    choice: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DeviceRef {
+    Id(usize),
+    Key(String),
 }
 
 #[derive(Deserialize)]
@@ -631,6 +727,12 @@ enum Operation {
         beats: f64,
         phrase_beats: Option<f64>,
         notes: Vec<Note>,
+    },
+    SequenceClip {
+        destination: Placement,
+        name: String,
+        beats: f64,
+        pattern: super::sequencer::Pattern,
     },
     SampleClip {
         destination: Placement,
@@ -677,6 +779,10 @@ enum Operation {
         fade_in_seconds: Option<f64>,
         fade_out_seconds: Option<f64>,
     },
+    AudioGain {
+        clip: ClipRef,
+        gain_db: f32,
+    },
     TransformMidi {
         clip: ClipRef,
         from: Option<f64>,
@@ -696,13 +802,19 @@ enum Operation {
     },
     AddDevice {
         track: usize,
-        device: usize,
+        device: DeviceRef,
         controls: Option<Vec<ControlValue>>,
+        first: Option<bool>,
     },
     DeviceParameters {
         index: usize,
         controls: Option<Vec<ControlValue>>,
         enabled: Option<bool>,
+    },
+    DeviceAutomation {
+        index: usize,
+        id: u32,
+        points: Vec<Breakpoint>,
     },
     Automation {
         track: usize,
@@ -808,6 +920,21 @@ impl Operation {
                     Clip::new(name.clone(), beats, Source::Midi(notes)),
                 )?;
                 return Ok((format!("Created MIDI clip {name}"), reference.json()));
+            }
+            Self::SequenceClip {
+                destination,
+                name,
+                beats,
+                pattern,
+            } => {
+                return Self::MidiClip {
+                    destination,
+                    name,
+                    beats,
+                    phrase_beats: None,
+                    notes: pattern.notes(beats)?,
+                }
+                .apply(project);
             }
             Self::SampleClip {
                 destination,
@@ -995,6 +1122,29 @@ impl Operation {
                 }
                 format!("Updated fades on {}", clip.name)
             }
+            Self::AudioGain { clip, gain_db } => {
+                if !(-60.0..=20.0).contains(&gain_db) {
+                    return Err("Clip gain must be between −60 and +20 dB".into());
+                }
+                let target = match clip.location {
+                    Location::Arrangement => project
+                        .tracks
+                        .get_mut(clip.track)
+                        .and_then(|track| track.regions.get_mut(clip.index))
+                        .map(|region| &mut region.clip),
+                    Location::Session => project
+                        .tracks
+                        .get_mut(clip.track)
+                        .and_then(|track| track.slots.get_mut(clip.index))
+                        .and_then(Option::as_mut),
+                }
+                .ok_or("Clip reference does not exist")?;
+                if !matches!(target.source, Source::Audio { .. }) {
+                    return Err("Choose an audio clip".into());
+                }
+                target.audio.gain = 10.0_f32.powf(gain_db / 20.0);
+                format!("Set {} clip gain to {gain_db:+.1} dB", target.name)
+            }
             Self::TransformMidi {
                 clip,
                 from,
@@ -1085,12 +1235,23 @@ impl Operation {
                 track,
                 device,
                 controls,
+                first,
             } => {
-                if project.effects.len() >= 64 || (track != MASTER && track >= project.tracks.len())
+                if project
+                    .effects
+                    .iter()
+                    .filter(|effect| !crate::channel_strip::is_utility(effect))
+                    .count()
+                    >= 64
+                    || (track != MASTER && track >= project.tracks.len())
                 {
                     return Err("Choose a track with room for another device".into());
                 }
-                let device = DEVICES.get(device).ok_or("Unknown built-in device ID")?;
+                let device = match device {
+                    DeviceRef::Id(index) => DEVICES.get(index).copied(),
+                    DeviceRef::Key(key) => core_library::find(&key),
+                }
+                .ok_or("Unknown built-in device ID or key")?;
                 if device.midi
                     && project
                         .tracks
@@ -1099,10 +1260,21 @@ impl Operation {
                 {
                     return Err("Choose a MIDI track for this device".into());
                 }
+                if crate::matrix::kind(device.id).is_some() && track != MASTER {
+                    return Err("Add the Matrix coordinator to Master and configure each track's participation".into());
+                }
                 let mut effect = device.make(track);
                 set_controls(&mut effect, controls)?;
-                let index = project.effects.len();
-                project.effects.push(effect);
+                let index = if first == Some(true) {
+                    project
+                        .effects
+                        .iter()
+                        .position(|effect| effect.target == track)
+                        .unwrap_or(project.effects.len())
+                } else {
+                    project.effects.len()
+                };
+                project.effects.insert(index, effect);
                 return Ok((format!("Added {}", device.name), json!({"index": index})));
             }
             Self::DeviceParameters {
@@ -1148,6 +1320,34 @@ impl Operation {
                     }
                 }
                 format!("Edited {parameter:?} automation")
+            }
+            Self::DeviceAutomation {
+                index,
+                id,
+                mut points,
+            } => {
+                let effect = project
+                    .effects
+                    .get_mut(index)
+                    .ok_or("Device index does not exist")?;
+                if !core_library::identify(effect).is_some_and(|device| !device.midi)
+                    || !effect.controls.iter().any(|control| control.id == id)
+                {
+                    return Err("Choose a stock audio device control".into());
+                }
+                for point in &mut points {
+                    if point.beat == 0.0 {
+                        point.beat = 0.0;
+                    }
+                }
+                points.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+                effect.automation.retain(|lane| lane.id != id);
+                if !points.is_empty() {
+                    effect
+                        .automation
+                        .push(crate::effects::ControlAutomation { id, points });
+                }
+                format!("Updated {} control {id} automation", effect.name)
             }
             Self::Locator { name, beat } => {
                 let name = label(&name)?;
@@ -1215,10 +1415,25 @@ fn set_controls(
     effect: &mut crate::effects::Effect,
     values: Option<Vec<ControlValue>>,
 ) -> Result<(), String> {
+    let stock = core_library::identify(effect);
     for entry in values.into_iter().flatten() {
-        if !(0.0..=1.0).contains(&entry.value) {
-            return Err("Device values must be normalized from 0 to 1".into());
-        }
+        let value =
+            match (entry.value, entry.physical_value, entry.choice) {
+                (Some(value), None, None) if (0.0..=1.0).contains(&value) => value,
+                (None, Some(value), None) => stock
+                    .and_then(|stock| stock.normalized(entry.id, value))
+                    .ok_or("Physical value is outside this stock control's range")?,
+                (None, None, Some(choice)) => {
+                    let choices = stock.map_or(&[][..], |device| device.options(entry.id));
+                    let index = choices.iter().position(|label| label.eq_ignore_ascii_case(&choice))
+                        .ok_or("Unknown stock control choice")?;
+                    index as f64 / (choices.len() - 1).max(1) as f64
+                }
+                _ => return Err(
+                    "Supply one normalized value (0–1), a physical_value in stock units, or a catalog choice"
+                        .into(),
+                ),
+            };
         let control = effect
             .controls
             .iter_mut()
@@ -1226,9 +1441,9 @@ fn set_controls(
             .ok_or("Unknown control ID")?;
         control.value = if control.steps > 0 {
             let steps = f64::from(control.steps);
-            (entry.value * steps).round() / steps
+            (value * steps).round() / steps
         } else {
-            entry.value
+            value
         };
     }
     Ok(())
@@ -1398,9 +1613,21 @@ pub(super) fn tools() -> Value {
         }),
     ));
     let controls = array(object(
-        &["id", "value"],
-        json!({"id": integer, "value": number}),
+        &["id"],
+        json!({"id": integer, "value": number, "physical_value": number, "choice": string}),
     ));
+    let step = object(
+        &["pitch"],
+        json!({"pitch": integer, "velocity": number,
+        "gate": number, "ratchets": integer, "chance": number}),
+    );
+    let pattern = object(
+        &["step_beats"],
+        json!({"step_beats": number, "swing": number,
+        "seed": integer, "steps": array(json!({"anyOf": [step, {"type": "null"}]})),
+        "pitches": array(integer.clone()), "cycle_steps": integer, "density": number,
+        "ratchet_chance": number}),
+    );
     let points = array(object(
         &["beat", "value"],
         json!({"beat": number, "value": number}),
@@ -1429,12 +1656,18 @@ pub(super) fn tools() -> Value {
         operation(
             "add_track",
             &["name", "instrument"],
-            json!({"name": string, "instrument": {"enum": ["drums", "bass", "chords", "keys", "audio", "acoustic_drums", "analog_drums"]}, "gain_db": number, "pan": number}),
+            json!({"name": string, "instrument": {"enum": ["drums", "bass", "chords", "keys", "audio", "acoustic_drums", "analog_drums", "analog_pulse", "fm_pluck", "dub_organ"]}, "gain_db": number, "pan": number}),
         ),
         operation(
             "midi_clip",
             &["destination", "name", "beats", "notes"],
             json!({"destination": destination, "name": string, "beats": number, "phrase_beats": number, "notes": notes}),
+        ),
+        operation(
+            "sequence_clip",
+            &["destination", "name", "beats", "pattern"],
+            json!({"destination": destination, "name": string, "beats": number,
+                "pattern": pattern}),
         ),
         operation(
             "sample_clip",
@@ -1481,6 +1714,11 @@ pub(super) fn tools() -> Value {
             json!({"clip": reference, "fade_in_seconds": number, "fade_out_seconds": number}),
         ),
         operation(
+            "audio_gain",
+            &["clip", "gain_db"],
+            json!({"clip": reference, "gain_db": number}),
+        ),
+        operation(
             "transform_midi",
             &["clip"],
             json!({"clip": reference, "from": number, "to": number, "semitones": {"type": "integer"}, "grid_beats": number, "strength": number, "velocity_scale": number}),
@@ -1493,12 +1731,17 @@ pub(super) fn tools() -> Value {
         operation(
             "add_device",
             &["track", "device"],
-            json!({"track": integer, "device": integer, "controls": controls}),
+            json!({"track": integer, "device": {"anyOf": [integer, string]}, "controls": controls, "first": boolean}),
         ),
         operation(
             "device_parameters",
             &["index"],
             json!({"index": integer, "controls": controls, "enabled": boolean}),
+        ),
+        operation(
+            "device_automation",
+            &["index", "id", "points"],
+            json!({"index": integer, "id": integer, "points": points}),
         ),
         operation(
             "automation",
@@ -1519,8 +1762,8 @@ pub(super) fn tools() -> Value {
     ];
     json!([
         { "type": "function", "name": "inspect_project", "strict": false,
-          "description": "Read the working project. Use arrangement for chronological clips, structure for locator-bounded sections and track activity, spatial for supported render formats, track for a channel, clip for notes, and offset to page. Indexes are zero based.",
-          "parameters": object(&["kind"], json!({"kind": {"enum": ["overview", "selection", "arrangement", "structure", "spatial", "track", "clip", "audio", "devices", "library"]}, "track": integer, "clip": reference, "offset": integer})) },
+          "description": "Read the working project. Use arrangement for chronological clips, structure for locator-bounded sections, spatial for render capabilities, track for a channel, clip for notes, and offset to page. Devices uses the selected channel or Master when track is omitted. Device catalog accepts an optional stable device key and returns purpose, control IDs, units, ranges and choices. Indexes are zero based.",
+          "parameters": object(&["kind"], json!({"kind": {"enum": ["overview", "selection", "arrangement", "structure", "spatial", "track", "clip", "audio", "devices", "device_catalog", "library"]}, "track": integer, "clip": reference, "offset": integer, "device": string})) },
         { "type": "function", "name": "edit_project", "strict": false,
           "description": "Perform ordered DAW operations atomically in the turn's working copy. Read the output before giving the user a completion report. Each successful call sees earlier changes.",
           "parameters": object(&["operations"], json!({"operations": array(json!({"anyOf": operations}))})) },

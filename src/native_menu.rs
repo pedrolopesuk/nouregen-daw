@@ -50,6 +50,11 @@ pub const CONSOLIDATE: u16 = 1018;
 pub const INSERT_SILENCE: u16 = 1019;
 pub const DUPLICATE_TIME: u16 = 1020;
 pub const DELETE_TIME: u16 = 1021;
+pub const BOUNCE: u16 = 1022;
+pub const QUICK_BOUNCE: u16 = 1023;
+pub const BOUNCE_NEW_TRACK: u16 = 1024;
+pub const RESTORE_BOUNCE: u16 = 1025;
+pub const SELECT_LOOP: u16 = 1026;
 pub const LIBRARY: u16 = 1030;
 pub const FULL_HEIGHT_LIBRARY: u16 = 1031;
 pub const FULLSCREEN: u16 = 1032;
@@ -255,7 +260,7 @@ fn populate(menu: HMENU) -> bool {
                     Item(SAVE_AS, "Save &As…\tCtrl+Shift+S"),
                     Separator,
                     Item(IMPORT, "&Import Audio or MIDI…"),
-                    Item(EXPORT, "&Export Arrangement WAV…"),
+                    Item(EXPORT, "&Export Audio…\tCtrl+Shift+R"),
                     Item(EXPORT_MIDI, "Export Selected MIDI Clip…\tCtrl+Shift+E"),
                     Separator,
                     Item(PREFERENCES, "&Preferences…\tCtrl+,"),
@@ -276,7 +281,12 @@ fn populate(menu: HMENU) -> bool {
                     Item(DELETE, "De&lete\tDel"),
                     Separator,
                     Item(LOOP_SELECTION, "Loop Selection\tCtrl+L"),
+                    Item(SELECT_LOOP, "Select Loop Material\tCtrl+Shift+L"),
                     Item(CONSOLIDATE, "Consolidate\tCtrl+J"),
+                    Item(BOUNCE, "Bounce in Place…\tCtrl+Shift+J"),
+                    Item(QUICK_BOUNCE, "Quick Bounce in Place\tCtrl+Alt+J"),
+                    Item(BOUNCE_NEW_TRACK, "Bounce to New Track"),
+                    Item(RESTORE_BOUNCE, "Restore Bounce Source"),
                     Sub(
                         "Time edits",
                         &[

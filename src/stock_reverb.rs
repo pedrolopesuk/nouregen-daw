@@ -3,6 +3,14 @@
 
 const DELAYS_MS: [f32; 8] = [29.7, 37.1, 41.1, 47.3, 53.3, 59.9, 67.7, 73.3];
 
+fn room_scale(size: f32) -> f32 {
+    0.4 + 0.012 * size
+}
+
+pub(crate) fn first_reflection_seconds(size: f32) -> f32 {
+    DELAYS_MS[0] * room_scale(size) * 0.001
+}
+
 pub(crate) struct Room {
     rate: f32,
     lines: [Vec<f32>; 8],
@@ -27,7 +35,7 @@ impl Room {
         let length = self.lines[0].len();
         let damping =
             1.0 - (-std::f32::consts::TAU * damping.min(self.rate * 0.45) / self.rate).exp();
-        let size = 0.4 + 0.012 * size;
+        let size = room_scale(size);
         let smooth = 1.0 - (-40.0 / self.rate).exp();
         let scale = self.size.get_or_insert(size);
         let feedback = DELAYS_MS.map(|ms| 10.0_f32.powf(-0.003 * ms * size / decay));

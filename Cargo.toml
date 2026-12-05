@@ -1,11 +1,11 @@
 [package]
-name = "tandem-daw"
+name = "nouregen-daw"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
 [[bin]]
-name = "tandem"
+name = "nouregen"
 path = "src/main.rs"
 
 [dependencies]
@@ -26,7 +26,11 @@ ring = "0.17.14"
 url = "2.5.9"
 ebur128 = "0.1.11"
 egui_commonmark = { version = "0.22", default-features = false }
+flacenc = { version = "0.5.1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_Threading", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+symphonia = { version = "0.5.5", default-features = false, features = ["flac"] }

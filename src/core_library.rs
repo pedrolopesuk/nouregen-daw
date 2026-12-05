@@ -2,6 +2,9 @@ use crate::effects::{Control, Effect};
 use crate::project::{Clip, Note, Project, Source};
 use std::f32::consts::TAU;
 use std::sync::{Arc, OnceLock};
+pub(crate) mod advanced;
+pub(crate) mod eq12;
+pub(crate) mod mix_processing;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Device {
@@ -12,7 +15,58 @@ pub(crate) struct Device {
     parameters: &'static [Parameter],
 }
 
-type Parameter = (&'static str, f64, f64, f64, i32, &'static str);
+pub(crate) type Parameter = (&'static str, f64, f64, f64, i32, &'static str);
+
+pub(crate) const SATURATION_CURVE_ID: u32 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaturationCurve {
+    Tape,
+    SoftSine,
+    Tube,
+    SoftClip,
+    HardClip,
+    Fold,
+}
+
+impl SaturationCurve {
+    pub const ALL: [Self; 6] = [
+        Self::Tape,
+        Self::SoftSine,
+        Self::Tube,
+        Self::SoftClip,
+        Self::HardClip,
+        Self::Fold,
+    ];
+    const STEPS: i32 = Self::ALL.len() as i32 - 1;
+
+    pub fn from_index(value: f32) -> Self {
+        Self::ALL[value.round().clamp(0.0, Self::STEPS as f32) as usize]
+    }
+
+    #[cfg(test)]
+    fn normalized(self) -> f64 {
+        self as u32 as f64 / f64::from(Self::STEPS)
+    }
+
+    pub fn shape(self, driven: f32) -> f32 {
+        match self {
+            Self::Tape => driven.tanh(),
+            Self::SoftSine => driven.clamp(-TAU * 0.25, TAU * 0.25).sin(),
+            Self::Tube => {
+                const BIAS: f32 = 0.35;
+                const CENTER: f32 = 0.336_375_53; // tanh(BIAS)
+                ((driven + BIAS).tanh() - CENTER) / (1.0 + CENTER)
+            }
+            Self::SoftClip => {
+                let x = driven.clamp(-1.0, 1.0);
+                x * (1.5 - 0.5 * x * x)
+            }
+            Self::HardClip => driven.clamp(-1.0, 1.0),
+            Self::Fold => 1.0 - ((driven + 1.0).rem_euclid(4.0) - 2.0).abs(),
+        }
+    }
+}
 
 pub(crate) const DEVICES: &[Device] = &[
     Device {
@@ -59,6 +113,14 @@ pub(crate) const DEVICES: &[Device] = &[
             ("Drive", 0.25, 0.0, 24.0, 0, "dB"),
             ("Tone", 0.65, 0.0, 100.0, 0, "%"),
             ("Mix", 0.6, 0.0, 100.0, 0, "%"),
+            (
+                "Curve",
+                0.0,
+                0.0,
+                SaturationCurve::STEPS as f64,
+                SaturationCurve::STEPS,
+                "",
+            ),
         ],
     },
     Device {
@@ -143,51 +205,360 @@ pub(crate) const DEVICES: &[Device] = &[
             ("Mix", 1.0, 0.0, 100.0, 0, "%"),
         ],
     },
+    Device {
+        id: "short-echo",
+        name: "Short Echo",
+        family: "Delay",
+        midi: false,
+        parameters: &[
+            ("Time", 0.32, 4.0, 180.0, 0, "ms"),
+            ("Feedback", 0.40, 0.0, 78.0, 0, "%"),
+            ("Crossfeed", 0.35, 0.0, 100.0, 0, "%"),
+            ("Mix", 0.20, 0.0, 100.0, 0, "%"),
+            ("Damping", 0.42, 600.0, 12_000.0, 0, "Hz"),
+            ("Stereo offset", 0.34, 0.0, 32.0, 0, "ms"),
+        ],
+    },
+    Device {
+        id: "parametric-eq",
+        name: "Parametric EQ",
+        family: "Equalizer",
+        midi: false,
+        parameters: &[
+            ("Frequency", 0.56, 30.0, 16_000.0, 0, "Hz"),
+            ("Gain", 0.5, -18.0, 18.0, 0, "dB"),
+            ("Q", 0.14, 0.3, 12.0, 0, ""),
+        ],
+    },
+    Device {
+        id: "dynamic-eq",
+        name: "Resonance Control",
+        family: "Dynamics",
+        midi: false,
+        parameters: &[
+            ("Frequency", 0.69, 45.0, 16_000.0, 0, "Hz"),
+            ("Q", 0.30, 0.5, 12.0, 0, ""),
+            ("Threshold", 0.52, -60.0, 0.0, 0, "dBFS"),
+            ("Max cut", 0.28, 0.0, 15.0, 0, "dB"),
+            ("Attack", 0.19, 0.5, 40.0, 0, "ms"),
+            ("Release", 0.28, 20.0, 400.0, 0, "ms"),
+        ],
+    },
+    Device {
+        id: "soft-clip",
+        name: "Soft Clipper",
+        family: "Dynamics",
+        midi: false,
+        parameters: &[
+            ("Drive", 0.0, 0.0, 18.0, 0, "dB"),
+            ("Ceiling", 0.86, -12.0, 0.0, 0, "dBFS"),
+        ],
+    },
+    eq12::DEVICE,
+    advanced::SOOTHER,
+    advanced::RESONANCE,
+    advanced::DE_ESSER,
+    advanced::GATE,
+    advanced::TRANSIENT,
+    advanced::MULTIBAND,
+    advanced::CHORUS,
+    advanced::AUTOPAN,
+    advanced::TILT,
+    advanced::CRUSHER,
+    Device {
+        id: crate::matrix::EQ,
+        name: "Matrix EQ",
+        family: "Matrix",
+        midi: false,
+        parameters: crate::matrix::EQ_PARAMETERS,
+    },
+    Device {
+        id: crate::matrix::COMPRESSOR,
+        name: "Matrix Compressor",
+        family: "Matrix",
+        midi: false,
+        parameters: crate::matrix::COMP_PARAMETERS,
+    },
 ];
 
+const CHANNEL_UTILITY: Device = Device {
+    id: crate::channel_strip::KEY,
+    name: "Channel Utility",
+    family: "Channel strip",
+    midi: false,
+    parameters: crate::channel_strip::PARAMETERS,
+};
+
 impl Device {
+    pub(crate) fn purpose(self) -> &'static str {
+        match self.id {
+            crate::matrix::EQ => {
+                "Matrix EQ analyzes the frequency contribution of individual channels and distributes equalization across them to achieve the requested tonal balance while minimizing unnecessary processing."
+            }
+            crate::matrix::COMPRESSOR => {
+                "Matrix Compressor analyzes individual channel contributions to the combined signal and selectively distributes gain reduction, preserving channels that are not significantly responsible for triggering compression."
+            }
+            "utility" => "Trim level, stereo width, and left/right balance.",
+            "eq" => "Broad low, mid and high tonal balance.",
+            "compressor" => "Stereo-linked full-band bus compression.",
+            "drive" => "Shape audio with selectable saturation, tone and dry/wet blend.",
+            "echo" => "Stereo feedback delay with crossfeed.",
+            "short-echo" => "Short stereo echoes and flutters with damping and channel offset.",
+            "room-reverb" => "Stereo room ambience, damping, size and decay.",
+            "peak-limiter" => "Control sample peaks. Verify true peak with a render.",
+            "bass-width" => "Reduce low-frequency side signal while preserving the mono sum.",
+            "high-pass" => "Remove rumble or low-band spill with a fixed second-order slope.",
+            "parametric-eq" => "One static bell for a specific cut or boost.",
+            "dynamic-eq" => "One tuned band that reduces only when it exceeds threshold.",
+            "soft-clip" => "Shave sample peaks with a soft knee and ceiling.",
+            "transpose" => "Shift MIDI notes by semitones.",
+            "velocity" => "Scale and offset MIDI note velocities.",
+            "repeat" => "Retrigger MIDI notes at a subdivision with adjustable gate length.",
+            eq12::KEY => {
+                "Twelve parametric filters per bank with Stereo, Left/Right, or Mid/Side routing. Use band type, enable, frequency, gain and Q, plus shared Adaptive Q, Scale, and Output."
+            }
+            "spectral-soother" => {
+                "Adaptively reduce isolated peaks relative to neighboring analysis bands. Use sensitivity, depth and frequency limits; Delta auditions removed sound."
+            }
+            "resonance-reducer" => {
+                "Two independently tuned dynamic cuts with shared threshold and timing. Use when the ringing frequencies are known."
+            }
+            "de-esser" => {
+                "Reduce sibilance in a selected high-frequency band. Delta isolates the removed signal."
+            }
+            "gate" => {
+                "Expand below threshold to reduce bleed or noise while keeping louder notes intact."
+            }
+            "transient-shaper" => {
+                "Boost or soften attack and sustain independently with parallel mix."
+            }
+            "multiband-compressor" => {
+                "Compress low, mid and high bands independently with movable crossovers."
+            }
+            "stereo-chorus" => "Modulate short stereo delay taps for thickness and motion.",
+            "auto-pan" => "Use an LFO for stereo motion, or set phase to zero for tremolo.",
+            "tilt-eq" => "Tilt highs and lows in opposite directions around a pivot.",
+            "bit-crusher" => "Reduce sample rate and bit depth for deliberate digital coloration.",
+            _ => "",
+        }
+    }
+
+    pub(crate) fn reports_reduction(self) -> bool {
+        matches!(
+            self.id,
+            "compressor"
+                | "peak-limiter"
+                | "dynamic-eq"
+                | "soft-clip"
+                | "spectral-soother"
+                | "resonance-reducer"
+                | "de-esser"
+                | "gate"
+                | "transient-shaper"
+                | "multiband-compressor"
+        )
+    }
+
+    pub(crate) fn options(self, id: u32) -> &'static [&'static str] {
+        if self.id == crate::channel_strip::KEY && id == crate::channel_strip::POLARITY as u32 {
+            return &["Off", "Invert"];
+        }
+        if crate::matrix::kind(self.id).is_some() {
+            return crate::matrix::choices(self.id, id);
+        }
+        match (self.id, id) {
+            (eq12::KEY, id) => eq12::choices(id as usize),
+            ("repeat", 0) => &["1/8", "1/16", "1/32", "1/64"],
+            ("drive", SATURATION_CURVE_ID) => &[
+                "Tape",
+                "Soft Sine",
+                "Tube",
+                "Soft Clip",
+                "Hard Clip",
+                "Fold",
+            ],
+            _ => advanced::choices(self.id, id as usize),
+        }
+    }
+
+    pub(crate) fn range(self, id: u32) -> Option<(f64, f64, &'static str, bool)> {
+        if crate::matrix::kind(self.id).is_some()
+            && let Some(range) = crate::matrix::range(id)
+        {
+            return Some(range);
+        }
+        let &(_, _, min, max, _, unit) = self.parameters.get(id as usize)?;
+        Some((min, max, unit, self.logarithmic(id as usize)))
+    }
+
+    fn logarithmic(self, index: usize) -> bool {
+        index == 0 && matches!(self.id, "parametric-eq" | "dynamic-eq")
+            || self.id == eq12::KEY && matches!(eq12::band_parameter(index), Some(1 | 3))
+            || advanced::logarithmic(self.id, index)
+            || self.id == crate::matrix::EQ
+                && index >= crate::matrix::EQ_START
+                && matches!((index - crate::matrix::EQ_START) % 4, 1 | 3)
+    }
+
+    fn physical(self, index: usize, value: f64) -> f64 {
+        let (_, _, min, max, _, _) = self.parameters[index];
+        if self.logarithmic(index) {
+            min * (max / min).powf(value)
+        } else {
+            min + (max - min) * value
+        }
+    }
+
+    pub(crate) fn normalized(self, id: u32, value: f64) -> Option<f64> {
+        let (min, max, _, logarithmic) = self.range(id)?;
+        if !(min..=max).contains(&value) {
+            return None;
+        }
+        Some(if logarithmic {
+            (value / min).ln() / (max / min).ln()
+        } else {
+            (value - min) / (max - min)
+        })
+    }
+
     pub fn make(self, target: usize) -> Effect {
-        Effect {
+        let mut effect = Effect {
             target,
             path: Default::default(),
             uid: format!("tandem:{}", self.id),
             name: self.name.into(),
             enabled: true,
             xy: [None; 2],
-            controls: self
-                .parameters
-                .iter()
-                .enumerate()
-                .map(|(index, &(name, initial, _, _, steps, _))| Control {
-                    id: index as u32,
-                    name: name.into(),
-                    value: initial,
-                    initial,
-                    steps,
-                })
+            automation: Vec::new(),
+            render_state: None,
+            controls: (0..self.parameters.len())
+                .map(|index| self.control(index))
                 .collect(),
+        };
+        if let Some(kind) = crate::matrix::kind(self.id) {
+            crate::matrix::append_controls(&mut effect, kind);
+        }
+        effect
+    }
+
+    fn control(self, index: usize) -> Control {
+        let (name, initial, _, _, steps, _) = self.parameters[index];
+        let initial = if self.id == eq12::KEY {
+            eq12::initial(index, initial)
+        } else {
+            initial
+        };
+        Control {
+            id: index as u32,
+            name: name.into(),
+            value: initial,
+            initial,
+            steps,
         }
     }
 
     pub(crate) fn value(self, effect: &Effect, index: usize) -> f32 {
-        let (_, initial, min, max, _, _) = self.parameters[index];
-        let value = effect
-            .controls
-            .iter()
-            .find(|c| c.id == index as u32)
-            .map_or(initial, |c| c.value);
-        (min + (max - min) * value) as f32
+        self.value_at(effect, index, None)
+    }
+
+    pub(crate) fn values<const N: usize>(self, effect: &Effect, beat: Option<f64>) -> [f32; N] {
+        std::array::from_fn(|index| {
+            if index < self.parameters.len() {
+                self.value_at(effect, index, beat)
+            } else {
+                0.0
+            }
+        })
+    }
+
+    pub(crate) fn value_at(self, effect: &Effect, index: usize, beat: Option<f64>) -> f32 {
+        let (_, initial, _, _, _, _) = self.parameters[index];
+        let initial = if self.id == eq12::KEY {
+            eq12::initial(index, initial)
+        } else {
+            initial
+        };
+        let value = beat
+            .and_then(|beat| {
+                let lane = effect
+                    .automation
+                    .iter()
+                    .find(|lane| lane.id == index as u32)?;
+                crate::project::envelope(&lane.points, beat).map(f64::from)
+            })
+            .unwrap_or_else(|| {
+                effect
+                    .controls
+                    .iter()
+                    .find(|c| c.id == index as u32)
+                    .map_or(initial, |c| c.value)
+            });
+        self.physical(index, value) as f32
+    }
+
+    pub(crate) fn frequency_response(
+        self,
+        values: [f32; 6],
+        rate: f32,
+        hz: f32,
+        reduction: f32,
+    ) -> f32 {
+        use mix_processing::Biquad;
+        let omega = TAU * hz / rate;
+        let pole = |frequency: f32| {
+            let z = (-TAU * frequency.min(rate * 0.45) / rate).exp();
+            let (sin, cos) = omega.sin_cos();
+            let re = 1.0 - z * cos;
+            let im = z * sin;
+            let norm = (1.0 - z) / (re * re + im * im);
+            [re * norm, -im * norm]
+        };
+        let sum =
+            |[re, im]: [f32; 2], amount: f32, direct: f32| [direct + re * amount, im * amount];
+        let [re, im] = match self.id {
+            "eq" => {
+                let [low, mid, high] = [values[0], values[1], values[2]].map(gain);
+                let a = sum(pole(220.0), low - mid, high);
+                let b = sum(pole(3200.0), mid - high, 0.0);
+                [a[0] + b[0], a[1] + b[1]]
+            }
+            "parametric-eq" => Biquad::peak(rate, values[0], values[2], values[1]).response(omega),
+            "high-pass" => {
+                let wet = values[1] * 0.01;
+                sum(
+                    Biquad::high_pass(rate, values[0]).response(omega),
+                    wet,
+                    1.0 - wet,
+                )
+            }
+            "bass-width" => sum(pole(values[0]), values[1] * 0.01 - 1.0, 1.0),
+            "dynamic-eq" => sum(
+                Biquad::band(rate, values[0], values[1]).response(omega),
+                reduction - 1.0,
+                1.0,
+            ),
+            _ => [1.0, 0.0],
+        };
+        20.0 * re.hypot(im).max(0.000001).log10()
     }
 
     pub fn format(self, id: u32, value: f64) -> String {
-        let Some(&(_, _, min, max, steps, unit)) = self.parameters.get(id as usize) else {
+        let Some((min, max, unit, logarithmic)) = self.range(id) else {
             return format!("{:.0}%", value * 100.0);
         };
-        if self.id == "repeat" && id == 0 {
-            return ["1/8", "1/16", "1/32", "1/64"][(value * 3.0).round().clamp(0.0, 3.0) as usize]
-                .into();
+        let physical = if logarithmic {
+            min * (max / min).powf(value)
+        } else {
+            min + (max - min) * value
+        };
+        let steps = self
+            .parameters
+            .get(id as usize)
+            .map_or(0, |parameter| parameter.4);
+        let options = self.options(id);
+        if !options.is_empty() {
+            return options[(physical.round() as usize).min(options.len() - 1)].into();
         }
-        let physical = min + (max - min) * value;
         if steps > 0 || unit == "%" || unit == "ms" && physical >= 10.0 {
             format!("{physical:.0} {unit}").trim_end().into()
         } else {
@@ -199,7 +570,33 @@ impl Device {
 pub(crate) fn identify(effect: &Effect) -> Option<Device> {
     let id = effect.uid.strip_prefix("tandem:")?;
     effect.path.as_os_str().is_empty().then_some(())?;
-    DEVICES.iter().copied().find(|d| d.id == id)
+    find(id)
+}
+
+pub(crate) fn find(key: &str) -> Option<Device> {
+    if key == crate::channel_strip::KEY {
+        return Some(CHANNEL_UTILITY);
+    }
+    let key = if key == eq12::LEGACY_KEY {
+        eq12::KEY
+    } else {
+        key
+    };
+    DEVICES.iter().copied().find(|device| device.id == key)
+}
+
+pub(crate) fn restore_saturation_curve(effect: &mut Effect) {
+    if let Some(device) = identify(effect).filter(|device| device.id == "drive")
+        && effect.controls.len() < 512
+        && !effect
+            .controls
+            .iter()
+            .any(|control| control.id == SATURATION_CURVE_ID)
+    {
+        effect
+            .controls
+            .push(device.control(SATURATION_CURVE_ID as usize));
+    }
 }
 
 pub(crate) struct Processor {
@@ -214,6 +611,11 @@ pub(crate) struct Processor {
     room: Option<Box<crate::stock_reverb::Room>>,
     limiter_gain: f32,
     high_pass_history: [[f32; 4]; 2],
+    mix_processor: mix_processing::MixProcessor,
+    advanced: Option<Box<advanced::Advanced>>,
+    eq: Option<Box<eq12::Processor>>,
+    saturation: Option<(SaturationCurve, SaturationCurve, f32)>,
+    tube_dc: [f32; 2],
 }
 
 fn gain(db: f32) -> f32 {
@@ -228,7 +630,7 @@ impl Processor {
             low: [0.0; 2],
             high_cut: [0.0; 2],
             envelope: 0.0,
-            delay: if device.id == "echo" {
+            delay: if matches!(device.id, "echo" | "short-echo") {
                 vec![[0.0; 2]; rate as usize + 2]
             } else {
                 Vec::new()
@@ -239,21 +641,65 @@ impl Processor {
                 .then(|| Box::new(crate::stock_reverb::Room::new(rate))),
             limiter_gain: 1.0,
             high_pass_history: [[0.0; 4]; 2],
+            mix_processor: mix_processing::MixProcessor::default(),
+            advanced: advanced::Advanced::new(device, rate as f32),
+            eq: (device.id == eq12::KEY).then(|| Box::new(eq12::Processor::new())),
+            saturation: None,
+            tube_dc: [0.0; 2],
         }
     }
 
+    #[cfg(test)]
     pub fn run(&mut self, effect: &Effect, frames: &mut [[f32; 2]]) -> f32 {
-        let value = |index| self.device.value(effect, index);
+        self.run_at(effect, frames, 0.0, false, None)
+    }
+
+    pub fn bands(&self) -> Option<advanced::BandReadings> {
+        self.advanced
+            .as_ref()?
+            .readings(self.device.id == "spectral-soother")
+    }
+
+    pub fn eq_spectrum(&self) -> Option<&[f32; eq12::SPECTRUM_BINS]> {
+        self.eq.as_ref().map(|eq| eq.spectrum())
+    }
+
+    pub fn run_at(
+        &mut self,
+        effect: &Effect,
+        frames: &mut [[f32; 2]],
+        beat: f64,
+        analyze: bool,
+        audition: Option<eq12::Audition>,
+    ) -> f32 {
+        if let Some(eq) = &mut self.eq {
+            eq.run(effect, frames, self.rate, beat, analyze, audition);
+            return 1.0;
+        }
+        if let Some(processor) = &mut self.advanced {
+            return processor.run(self.device, effect, frames, beat, self.rate);
+        }
+        let value = |index| self.device.value_at(effect, index, Some(beat));
         let pole = |hz: f32| 1.0 - (-TAU * hz.min(self.rate * 0.45) / self.rate).exp();
         let mut minimum_gain = 1.0_f32;
         match self.device.id {
+            "parametric-eq" => {
+                self.mix_processor
+                    .peak_eq(frames, self.rate, value(0), value(2), value(1))
+            }
+            "dynamic-eq" => {
+                minimum_gain =
+                    self.mix_processor
+                        .de_resonate(frames, self.rate, std::array::from_fn(value))
+            }
+            "soft-clip" => {
+                minimum_gain = self
+                    .mix_processor
+                    .soft_clip(frames, gain(value(0)), gain(value(1)))
+            }
             "high-pass" => {
-                let (sin, cos) = (TAU * value(0).min(self.rate * 0.45) / self.rate).sin_cos();
-                let alpha = sin * std::f32::consts::FRAC_1_SQRT_2;
-                let norm = 1.0 / (1.0 + alpha);
-                let b0 = (1.0 + cos) * 0.5 * norm;
-                let a1 = -2.0 * cos * norm;
-                let a2 = (1.0 - alpha) * norm;
+                let (b0, a1, a2) =
+                    mix_processing::Biquad::high_pass(self.rate, value(0)).high_pass_coefficients();
                 let wet = value(1) * 0.01;
                 for frame in frames {
                     for (sample, history) in frame.iter_mut().zip(&mut self.high_pass_history) {
@@ -340,15 +786,48 @@ impl Processor {
             "drive" => {
                 let (drive, mix) = (gain(value(0)), value(2) * 0.01);
                 let tone = pole(460.0 + value(1) * 155.0);
+                let mode = SaturationCurve::from_index(value(SATURATION_CURVE_ID as usize));
+                let (previous, current, blend) = self.saturation.get_or_insert((mode, mode, 1.0));
+                if *current != mode {
+                    (*previous, *current, *blend) = (*current, mode, 0.0);
+                }
+                let normalization = drive.sqrt();
+                let transition = 1.0 / (self.rate * 0.005).max(1.0);
+                let dc_step = pole(8.0);
                 for frame in frames {
                     for (channel, sample) in frame.iter_mut().enumerate() {
-                        self.low[channel] +=
-                            ((*sample * drive).tanh() / drive.sqrt() - self.low[channel]) * tone;
+                        let driven = *sample * drive;
+                        let tube = if mode == SaturationCurve::Tube
+                            || *blend < 1.0 && *previous == SaturationCurve::Tube
+                        {
+                            let biased = SaturationCurve::Tube.shape(driven);
+                            self.tube_dc[channel] += (biased - self.tube_dc[channel]) * dc_step;
+                            biased - self.tube_dc[channel]
+                        } else {
+                            self.tube_dc[channel] = 0.0;
+                            0.0
+                        };
+                        let shape = |curve: SaturationCurve| {
+                            if curve == SaturationCurve::Tube {
+                                tube
+                            } else {
+                                curve.shape(driven)
+                            }
+                        };
+                        let next = shape(mode);
+                        let wet = if *blend < 1.0 {
+                            let old = shape(*previous);
+                            old + (next - old) * *blend
+                        } else {
+                            next
+                        };
+                        self.low[channel] += (wet / normalization - self.low[channel]) * tone;
                         *sample += (self.low[channel] - *sample) * mix;
                     }
+                    *blend = (*blend + transition).min(1.0);
                 }
             }
-            "echo" => {
+            "echo" | "short-echo" => {
                 let (time, feedback, crossfeed, mix) = (
                     value(0) * self.rate * 0.001,
                     value(1) * 0.01,
@@ -356,19 +835,33 @@ impl Processor {
                     value(3) * 0.01,
                 );
                 let len = self.delay.len();
+                let damping = if self.device.id == "short-echo" {
+                    pole(value(4))
+                } else {
+                    1.0
+                };
+                let stereo_offset = if self.device.id == "short-echo" {
+                    value(5) * self.rate * 0.001
+                } else {
+                    0.0
+                };
                 if self.delay_samples == 0.0 {
                     self.delay_samples = time;
                 }
                 for frame in frames {
                     self.delay_samples += (time - self.delay_samples) * 0.002;
-                    let position = self.delay_samples.floor() as usize;
-                    let fraction = self.delay_samples.fract();
-                    let a = self.delay[(self.cursor + len - position) % len];
-                    let b = self.delay[(self.cursor + len - position - 1) % len];
-                    let [l, r] = [
-                        a[0] + (b[0] - a[0]) * fraction,
-                        a[1] + (b[1] - a[1]) * fraction,
-                    ];
+                    let taps: [f32; 2] = std::array::from_fn(|channel| {
+                        let time = self.delay_samples + stereo_offset * channel as f32;
+                        let position = time.floor() as usize;
+                        let fraction = time.fract();
+                        let a = self.delay[(self.cursor + len - position) % len][channel];
+                        let b = self.delay[(self.cursor + len - position - 1) % len][channel];
+                        a + (b - a) * fraction
+                    });
+                    for (filtered, tap) in self.low.iter_mut().zip(taps) {
+                        *filtered += (tap - *filtered) * damping;
+                    }
+                    let [l, r] = self.low;
                     self.delay[self.cursor] = [
                         frame[0] + (l + (r - l) * crossfeed) * feedback,
                         frame[1] + (r + (l - r) * crossfeed) * feedback,
@@ -557,6 +1050,56 @@ pub(crate) fn sample(index: usize, tempo: f64) -> Option<Clip> {
 mod tests {
     use super::*;
     use crate::project::Instrument;
+
+    #[test]
+    fn saturation_curves_sound_distinct_and_old_projects_keep_the_tape_curve() {
+        let device = DEVICES
+            .iter()
+            .copied()
+            .find(|device| device.id == "drive")
+            .unwrap();
+        let mut effect = device.make(crate::effects::MASTER);
+        effect.controls[0].value = 0.75;
+        effect.controls[2].value = 1.0;
+        let input: Vec<_> = (0..1024)
+            .map(|i| [0.75 * (TAU * 440.0 * i as f32 / 48_000.0).sin(); 2])
+            .collect();
+        let render = |effect: &Effect| {
+            let mut frames = input.clone();
+            Processor::new(device, 48_000).run(effect, &mut frames);
+            frames
+        };
+        let tape = render(&effect);
+        let mut legacy = effect.clone();
+        legacy.controls.pop();
+        assert_eq!(render(&legacy), tape);
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Saturation.nouregen");
+        let mut project = Project::empty();
+        project.effects.push(legacy);
+        crate::project::save(&project, &path).unwrap();
+        let restored = crate::project::open(&path).unwrap();
+        assert_eq!(restored.effects[0].controls[3].value, 0.0);
+        assert_eq!(render(&restored.effects[0]), tape);
+
+        let mut rendered = Vec::new();
+        for curve in SaturationCurve::ALL {
+            effect.controls[3].value = curve.normalized();
+            let frames = render(&effect);
+            assert!(frames.iter().flatten().all(|sample| sample.is_finite()));
+            assert!(rendered.iter().all(|other| *other != frames));
+            rendered.push(frames);
+        }
+        project.effects[0] = effect;
+        crate::project::save(&project, &path).unwrap();
+        let reopened = crate::project::open(&path).unwrap();
+        assert_eq!(
+            reopened.effects[0].controls[3].value,
+            SaturationCurve::Fold.normalized()
+        );
+        assert_eq!(render(&reopened.effects[0]), *rendered.last().unwrap());
+    }
 
     #[test]
     fn high_pass_reduces_sub_energy_and_retains_the_top_end() {

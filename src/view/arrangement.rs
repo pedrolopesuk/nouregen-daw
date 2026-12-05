@@ -9,15 +9,17 @@ use egui::{CursorIcon, Modifiers, PointerButton, UiBuilder, Vec2};
 const ROW: f32 = arranger::ROW_HEIGHT;
 const MIN_ROW: f32 = arranger::FOLDED_ROW_HEIGHT;
 const MAX_ROW: f32 = 260.0;
-const RULER: f32 = 35.0;
+const RULER: f32 = 39.0;
 const OVERVIEW_HEIGHT: f32 = 24.0;
 const LOOP_TOP: f32 = 15.0;
-const LOOP_HEIGHT: f32 = 7.0;
-const TITLE: f32 = 19.0;
+const LOOP_HEIGHT: f32 = 11.0;
 const SCROLLBAR: f32 = 7.0;
 const MIN_CLIP: f64 = 0.015625;
 const ENVELOPE: Color32 = Color32::from_rgb(238, 139, 157);
 const CURSOR: Color32 = Color32::from_rgb(239, 198, 137);
+const MIX_BUTTON_HEIGHT: f32 = 23.0;
+const MIX_KNOB_DIAMETER: f32 = 33.0;
+const MIX_KNOB_WITH_LABEL: f32 = 46.0;
 
 fn paint_time_grid(p: &Painter, g: &Geometry, bounds: Rect, step: f64, contrast: f32) {
     let palette = control_skin::palette(p.ctx());
@@ -26,8 +28,8 @@ fn paint_time_grid(p: &Painter, g: &Geometry, bounds: Rect, step: f64, contrast:
     let first_band = (g.origin / band).floor() as usize;
     let last_band = (visible_end / band).ceil() as usize;
     for bar in ((first_band | 1)..last_band).step_by(2) {
-        let start = g.x(bar as f64 * band).max(bounds.left());
-        let end = g.x((bar + 1) as f64 * band).min(bounds.right());
+        let start = g.edge_x(p, bar as f64 * band).max(bounds.left());
+        let end = g.edge_x(p, (bar + 1) as f64 * band).min(bounds.right());
         p.rect_filled(
             Rect::from_min_max(pos2(start, bounds.top()), pos2(end, bounds.bottom())),
             0,
@@ -45,7 +47,7 @@ fn paint_time_grid(p: &Painter, g: &Geometry, bounds: Rect, step: f64, contrast:
         } else {
             9.0
         };
-        let x = g.pixel_x(p, beat);
+        let x = g.edge_x(p, beat) + pixel * 0.5;
         p.vline(
             x,
             bounds.y_range(),
@@ -61,6 +63,7 @@ struct Geometry {
     overview: Option<Rect>,
     rows: Vec<Rect>,
     master: Rect,
+    reference: Option<Rect>,
     max_y: f32,
     limit: f64,
     origin: f64,
@@ -73,6 +76,11 @@ impl Geometry {
             self.master.min,
             pos2(self.timeline.right(), self.master.bottom()),
         )
+    }
+
+    fn reference_timeline(&self) -> Option<Rect> {
+        self.reference
+            .map(|row| Rect::from_min_max(row.min, pos2(self.timeline.right(), row.bottom())))
     }
 
     fn channel_row(&self, track: usize) -> Rect {
@@ -88,6 +96,9 @@ impl Geometry {
     }
     fn pixel_x(&self, p: &Painter, beat: f64) -> f32 {
         p.round_to_pixel_center(self.x(beat))
+    }
+    fn edge_x(&self, p: &Painter, beat: f64) -> f32 {
+        self.x(beat).round_to_pixels(p.pixels_per_point())
     }
     fn beat(&self, x: f32) -> f64 {
         self.origin + f64::from((x - self.timeline.left()) / self.zoom)
@@ -106,10 +117,14 @@ impl Geometry {
     }
     fn rect(&self, track: usize, start: f64, end: f64) -> Rect {
         let r = self.rows[track];
-        let x = self.x(start) + 0.75;
+        Rect::from_min_max(pos2(self.x(start), r.top()), pos2(self.x(end), r.bottom()))
+    }
+
+    fn paint_clip_rect(&self, p: &Painter, row: Rect, start: f64, end: f64) -> Rect {
+        let density = p.pixels_per_point();
         Rect::from_min_max(
-            pos2(x, r.top() + 3.0),
-            pos2((self.x(end) - 0.75).max(x + 1.0), r.bottom() - 3.0),
+            pos2(self.edge_x(p, start), row.top().round_to_pixels(density)),
+            pos2(self.edge_x(p, end), row.bottom().round_to_pixels(density)),
         )
     }
     fn locator_rect(&self, beat: f64, name: &str) -> Rect {
@@ -153,6 +168,19 @@ impl Workstation {
         let mut geometry = self.arrange_geometry(surface);
         self.arrange_navigation(ui, &geometry);
         geometry = self.arrange_geometry(surface);
+        if ui.input(|input| input.pointer.primary_pressed())
+            && ui
+                .input(|input| input.pointer.interact_pos())
+                .is_some_and(|pointer| {
+                    surface.contains(pointer)
+                        && !geometry
+                            .reference
+                            .is_some_and(|lane| lane.contains(pointer))
+                })
+        {
+            self.reference_focused = false;
+            self.reference_selected = None;
+        }
         self.arrange_input(ui, &geometry);
         self.arrange.heights.resize(self.project.tracks.len(), ROW);
         self.arrange
@@ -170,18 +198,38 @@ impl Workstation {
             )
         });
         if !files.is_empty() {
-            let point = pointer
-                .filter(|pos| geometry.timeline.contains(*pos))
-                .map(|pos| {
-                    let track = geometry.row(pos.y).unwrap_or(self.project.tracks.len());
-                    let beat = self.arrange_snap(
-                        geometry.beat(pos.x),
-                        false,
-                        (track < self.project.tracks.len()).then_some(track),
-                    );
-                    Point { track, beat }
-                });
-            self.import_arrangement_drop(files, point);
+            if let Some(pos) =
+                pointer.filter(|pos| geometry.reference.is_some_and(|lane| lane.contains(*pos)))
+            {
+                let mut beat = self.arrange_snap(geometry.beat(pos.x), false, None);
+                let mut imported = false;
+                for path in files.iter().filter(|path| {
+                    path.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+                }) {
+                    if let Some(end) = self.load_reference(path, beat) {
+                        beat = end;
+                    }
+                    imported = true;
+                }
+                if !imported {
+                    self.status = "The reference lane accepts WAV files".into();
+                }
+            } else {
+                let point = pointer
+                    .filter(|pos| geometry.timeline.contains(*pos))
+                    .map(|pos| {
+                        let track = geometry.row(pos.y).unwrap_or(self.project.tracks.len());
+                        let beat = self.arrange_snap(
+                            geometry.beat(pos.x),
+                            false,
+                            (track < self.project.tracks.len()).then_some(track),
+                        );
+                        Point { track, beat }
+                    });
+                self.import_arrangement_drop(files, point);
+            }
             self.arrange.heights.resize(self.project.tracks.len(), ROW);
             self.arrange
                 .parameters
@@ -193,7 +241,7 @@ impl Workstation {
     }
 
     pub(super) fn arrange_view_menu(&mut self, ui: &mut Ui) {
-        if ui.button("Fit song width  ·  W").clicked() {
+        if text_button(ui, "Fit song width  ·  W").clicked() {
             self.arrange_fit(None);
             ui.close();
         }
@@ -255,7 +303,20 @@ impl Workstation {
             };
         let right = surface.right();
         let track_count = self.arrange.heights.len();
-        let mix_bottom = surface.bottom().max(top + MIN_ROW);
+        let bottom = surface.bottom().max(top + MIN_ROW);
+        let reference_height = if self.reference_visible {
+            (bottom - top - 2.0 * MIN_ROW).clamp(0.0, 76.0)
+        } else {
+            0.0
+        };
+        let mix_bottom = bottom - reference_height;
+        let reference = (reference_height >= 25.0)
+            .then(|| Rect::from_min_max(pos2(surface.left(), mix_bottom), pos2(right, bottom)));
+        let mix_bottom = if reference.is_some() {
+            mix_bottom
+        } else {
+            bottom
+        };
         let mix_height = mix_bottom - top;
         let fit = (mix_height / (track_count + 1) as f32).clamp(MIN_ROW, MAX_ROW);
         let master_height = if self.arrange.fit_height {
@@ -307,6 +368,7 @@ impl Workstation {
         let limit = self
             .project
             .end()
+            .max(self.project.reference.end(self.project.tempo))
             .max(markers)
             .max(self.project.loop_end)
             .max(32.0)
@@ -329,6 +391,7 @@ impl Workstation {
             overview,
             rows,
             master,
+            reference,
             max_y,
             limit: end,
             origin: self.origin,
@@ -358,8 +421,9 @@ impl Workstation {
             } else if modifiers.alt {
                 if g.master.contains(p) {
                     self.arrange.fit_height = false;
-                    self.arrange.master_height =
-                        (g.master.height() + scroll.y * 0.37).clamp(MIN_ROW, MAX_ROW);
+                    self.arrange_set_master_height(
+                        (g.master.height() + scroll.y * 0.37).clamp(MIN_ROW, MAX_ROW),
+                    );
                 } else if let Some(t) = g.row(p.y) {
                     self.arrange.fit_height = false;
                     let span = self.arrange.range.filter(|span| span.tracks().contains(&t));
@@ -428,7 +492,7 @@ impl Workstation {
             if !rect.contains(p) {
                 continue;
             }
-            let title = (rect.height() - 2.0).min(TITLE);
+            let title = rect.height().min(ARRANGEMENT_TITLE_HEIGHT);
             let edge = (rect.width() * 0.24).clamp(2.0, 7.0);
             let left = p.x <= rect.left() + edge;
             let right = p.x >= rect.right() - edge;
@@ -533,8 +597,10 @@ impl Workstation {
             return;
         };
         let bypass = mods.alt && !mods.command;
+        let pan_ready = mods.command && mods.alt;
         let fades_over_automation = ui.input(|i| i.key_down(egui::Key::F));
         if pressed && self.arrange.drag.is_none() && !egui::Popup::is_any_open(ui.ctx()) {
+            self.arrange.loop_focused = false;
             if ruler.contains_pointer() || timeline.contains_pointer() {
                 ui.memory_mut(|memory| {
                     if let Some(id) = memory.focused() {
@@ -566,7 +632,7 @@ impl Workstation {
                     Some(self.ruler_press(g, p))
                 }
             } else if (timeline.contains_pointer() || master.contains_pointer())
-                && (middle || mods.command && mods.alt)
+                && (middle || pan_ready)
             {
                 Some(DragKind::Pan {
                     origin: self.origin,
@@ -660,8 +726,21 @@ impl Workstation {
                 drag.active = true;
             }
             self.arrange.drag = Some(drag);
+            if matches!(drag.kind, DragKind::Pan { .. }) {
+                ui.ctx().set_cursor_icon(if drag.active {
+                    CursorIcon::Grabbing
+                } else {
+                    CursorIcon::Grab
+                });
+            }
             if drag.active {
-                self.drag_update(g, drag, p, mods);
+                let over_reference = matches!(drag.kind, DragKind::Translate(Some(_)))
+                    && g.reference_timeline().is_some_and(|lane| lane.contains(p));
+                if over_reference {
+                    self.arrange.preview = None;
+                } else {
+                    self.drag_update(g, drag, p, mods);
+                }
                 if matches!(drag.kind, DragKind::Automation { index: None, .. }) {
                     pencil_cursor(ui.ctx(), p);
                 } else {
@@ -681,7 +760,9 @@ impl Workstation {
                         {
                             CursorIcon::NotAllowed
                         }
-                        DragKind::Translate(..) if mods.command => CursorIcon::Copy,
+                        DragKind::Translate(..) if mods.command || over_reference => {
+                            CursorIcon::Copy
+                        }
                         _ => CursorIcon::Grabbing,
                     });
                 }
@@ -692,7 +773,18 @@ impl Workstation {
                 }
                 self.arrange.drag = None;
                 if drag.active {
-                    self.drag_commit(drag.kind);
+                    if let DragKind::Translate(Some((track, index))) = drag.kind
+                        && g.reference_timeline().is_some_and(|lane| lane.contains(p))
+                    {
+                        let clip = self.project.tracks[track].regions[index].clip.clone();
+                        let start =
+                            self.arrange_snap(g.beat(p.x) - self.arrange.drag_grip, bypass, None);
+                        if self.insert_reference_clip(clip, start).is_none() {
+                            self.status = "Drag an audio clip into the reference lane".into();
+                        }
+                    } else {
+                        self.drag_commit(drag.kind);
+                    }
                 } else if let DragKind::Ruler { beat, .. } = drag.kind
                     && released
                 {
@@ -709,25 +801,13 @@ impl Workstation {
                     let beat = self.project.locators[index].beat;
                     self.command(Command::Locate(beat));
                     self.arrange.follow_paused = false;
-                } else if let DragKind::Loop { start, end, .. } = drag.kind {
-                    let t = self.track.min(g.rows.len().saturating_sub(1));
-                    self.arrange_select(
-                        Point {
-                            track: t,
-                            beat: start,
-                        },
-                        false,
-                    );
-                    self.arrange.range = Some(Span {
-                        anchor: self.arrange.cursor,
-                        tip: Point {
-                            track: t,
-                            beat: end,
-                        },
-                    });
+                } else if matches!(drag.kind, DragKind::Loop { .. }) {
+                    self.select_loop_material();
                 }
                 self.arrange.preview = None;
             }
+        } else if pan_ready && (master.hovered() || timeline.hovered()) {
+            ui.ctx().set_cursor_icon(CursorIcon::Grab);
         } else if let Some(t) = if master.hovered() {
             Some(MASTER_CHANNEL)
         } else if timeline.hovered() {
@@ -845,14 +925,12 @@ impl Workstation {
             timeline.context_menu(|ui| {
                 let t = self.arrange.cursor.track;
                 let cursor = self.arrange.cursor.beat;
-                if ui.button("Play from edit cursor").clicked() {
+                if text_button(ui, "Play from edit cursor").clicked() {
                     self.arrange_play(Some(cursor));
                     ui.close();
                 }
                 if self.arrange.range.is_some()
-                    && ui
-                        .button("Fade from time selection    Ctrl+Alt+F")
-                        .clicked()
+                    && text_button(ui, "Fade from time selection    Ctrl+Alt+F").clicked()
                 {
                     self.arrange_fades_from_selection();
                     ui.close();
@@ -860,28 +938,57 @@ impl Workstation {
                 if self.selection.is_none()
                     && self.arrange.detail.is_none()
                     && t < self.project.tracks.len()
-                    && ui.button("Insert clip here").clicked()
+                    && text_button(ui, "Insert clip here").clicked()
                 {
                     self.create_clip(Selection::Region(t, 0), cursor);
                     ui.close();
                 }
-                if ui.button("Consolidate    Ctrl+J").clicked() {
+                if text_button(ui, "Consolidate    Ctrl+J").clicked() {
                     self.arrange_consolidate();
                     ui.close();
                 }
-                if ui.button("Split    Ctrl+E").clicked() {
+                if text_button(ui, "Bounce in Place…").clicked() {
+                    self.open_bounce(false);
+                    ui.close();
+                }
+                if text_button(ui, "Quick Bounce in Place").clicked() {
+                    self.open_bounce(true);
+                    ui.close();
+                }
+                if text_button(ui, "Bounce to New Track").clicked() {
+                    self.start_bounce(crate::engine::BounceOptions {
+                        disable_source: false,
+                        ..self.render_preferences.bounce
+                    });
+                    ui.close();
+                }
+                if self
+                    .project
+                    .bounces
+                    .iter()
+                    .any(|origin| origin.rendered == self.track)
+                    && text_button(ui, "Restore Bounce Source").clicked()
+                {
+                    self.restore_bounce();
+                    ui.close();
+                }
+                if text_button(ui, "Export Audio…    Ctrl+Shift+R").clicked() {
+                    self.export();
+                    ui.close();
+                }
+                if text_button(ui, "Split    Ctrl+E").clicked() {
                     self.arrange_split();
                     ui.close();
                 }
                 ui.separator();
                 if let Some(selection @ Selection::Region(..)) = self.selection
-                    && ui.button("Copy clip to Session").clicked()
+                    && text_button(ui, "Copy clip to Session").clicked()
                 {
                     self.transfer(selection);
                     ui.close();
                 }
                 self.arrange_edit_menu(ui);
-                if ui.button("Toggle Clip Activation    0").clicked() {
+                if text_button(ui, "Toggle Clip Activation    0").clicked() {
                     self.arrange_toggle_clips();
                     ui.close();
                 }
@@ -918,14 +1025,20 @@ impl Workstation {
                         self.gesture();
                         self.project.locators[index].name = name;
                     }
-                    if ui.button("Delete locator").clicked() {
+                    if text_button(ui, "Delete locator").clicked() {
                         self.edit();
                         self.project.locators.remove(index);
                         ui.close();
                     }
-                } else if ui.button("Add locator here").clicked() {
-                    self.arrange_add_locator(beat);
-                    ui.close();
+                } else {
+                    if text_button(ui, "Select Loop Material    Ctrl+Shift+L").clicked() {
+                        self.select_loop_material();
+                        ui.close();
+                    }
+                    if text_button(ui, "Add locator here").clicked() {
+                        self.arrange_add_locator(beat);
+                        ui.close();
+                    }
                 }
             });
     }
@@ -1112,7 +1225,8 @@ impl Workstation {
                 let start = r.start;
                 let end = start + r.clip.beats;
                 let minimum = MIN_CLIP.min(r.clip.beats);
-                let min_start = (start - r.clip.offset / r.clip.unit(self.project.tempo)).max(0.0);
+                let min_start =
+                    (start - r.clip.offset / r.clip.source_unit(self.project.tempo)).max(0.0);
                 let max_end = (start + r.clip.media_end(self.project.tempo)).clamp(end, MAX_BEAT);
                 let point = self.arrange_snap(mouse - self.arrange.drag_grip, bypass, Some(track));
                 let (start, end) = match edge {
@@ -1166,9 +1280,9 @@ impl Workstation {
                 self.arrange.fit_height = false;
                 if mods.alt {
                     self.arrange.heights.fill(new);
-                    self.arrange.master_height = new;
+                    self.arrange_set_master_height(new);
                 } else if track == MASTER_CHANNEL {
-                    self.arrange.master_height = new;
+                    self.arrange_set_master_height(new);
                 } else {
                     self.arrange.heights[track] = new;
                 }
@@ -1263,13 +1377,7 @@ impl Workstation {
                 let index = arranger::overwrite(lane, adjusted, self.project.tempo);
                 self.select(Selection::Region(track, index));
             }
-            Some(Preview::Loop(a, b))
-                if (a, b) != (self.project.loop_start, self.project.loop_end) =>
-            {
-                self.edit();
-                self.project.loop_start = a;
-                self.project.loop_end = b;
-            }
+            Some(Preview::Loop(a, b)) => self.set_loop_bounds(a, b),
             Some(Preview::Locator(i, beat)) if self.project.locators[i].beat != beat => {
                 self.edit();
                 self.project.locators[i].beat = beat;
@@ -1442,11 +1550,6 @@ impl Workstation {
         let headers = Rect::from_min_max(g.timeline.right_top(), g.body.right_bottom());
         p.rect_filled(headers, 0, palette.panel);
         let pixel = 1.0 / p.pixels_per_point();
-        p.vline(
-            p.round_to_pixel_center(headers.left() + pixel * 0.5),
-            headers.y_range(),
-            Stroke::new(pixel, LINE),
-        );
         let play_x = g.pixel_x(&p, self.arrange.seek_preview.unwrap_or_else(|| self.beat()));
         let cue_x = g.pixel_x(&p, self.arrange_play_start());
         self.paint_overview(&p, g);
@@ -1460,7 +1563,7 @@ impl Workstation {
             if !row.intersects(g.body) {
                 continue;
             }
-            let clipped = row.intersect(g.body);
+            let clipped = row.round_to_pixels(p.pixels_per_point()).intersect(g.body);
             grid.rect_filled(
                 clipped,
                 0,
@@ -1502,7 +1605,7 @@ impl Workstation {
             }
             let track = &self.project.tracks[t];
             let color = track_color(track.color);
-            let clips = grid.with_clip_rect(row.intersect(g.timeline));
+            let clips = grid.with_clip_rect(row.round_to_pixels(p.pixels_per_point()));
             let current = (auditioning
                 && !track.mute
                 && (!solo || track.solo)
@@ -1517,10 +1620,11 @@ impl Workstation {
             })
             .flatten();
             for (i, r) in track.regions.iter().enumerate() {
-                let rect = g.rect(t, r.start, r.start + r.clip.beats);
-                if !rect.intersects(g.timeline) {
+                let rect = g.paint_clip_rect(&clips, row, r.start, r.start + r.clip.beats);
+                if !rect.intersect(clips.clip_rect()).is_positive() {
                     continue;
                 }
+                let clip_painter = clips.with_clip_rect(rect);
                 let draft = if let Some(Preview::Fade(t_preview, i_preview, edit)) =
                     self.arrange.preview
                     && (t_preview, i_preview) == (t, i)
@@ -1534,24 +1638,29 @@ impl Workstation {
                 let clip = draft.as_ref().unwrap_or(&r.clip);
                 let selected = self.selection == Some(Selection::Region(t, i));
                 let in_motion = self.arrange.drag.is_some_and(|d| d.active && matches!(d.kind, DragKind::Translate(Some((from, index))) if from == t && index == i));
-                let color = if track.mute || in_motion || !r.clip.enabled {
+                let color = if in_motion || !r.clip.enabled {
                     color.gamma_multiply(0.57)
                 } else {
                     color
                 };
+                let mut content = clip_painter.clone();
+                if track.mute {
+                    content.multiply_opacity(0.44);
+                }
                 block(
-                    &clips.with_clip_rect(rect.intersect(g.timeline)),
+                    &content,
                     rect,
                     clip,
                     color,
                     selected,
                     self.project.tempo,
                     self.arrange.waveform_gain,
+                    ARRANGEMENT_TITLE_HEIGHT,
                 );
                 if current == Some(i) && r.clip.enabled && !in_motion {
                     let y = rect.bottom() - 1.5;
                     let end = g.x(play_beat).clamp(rect.left(), rect.right());
-                    clips.hline(
+                    clip_painter.hline(
                         rect.left()..=end,
                         y,
                         Stroke::new(2.0_f32, color.lerp_to_gamma(TEXT, 0.38)),
@@ -1562,7 +1671,7 @@ impl Workstation {
                     && rect.width() >= 28.0
                 {
                     self.paint_fades(
-                        &clips,
+                        &clip_painter,
                         clip,
                         rect,
                         draft.is_some() || selected || hover.is_some_and(|p| rect.contains(p)),
@@ -1572,7 +1681,7 @@ impl Workstation {
             if row.bottom() <= g.body.bottom() {
                 grid.hline(
                     left..=right,
-                    p.round_to_pixel_center(row.bottom() - pixel * 0.5),
+                    row.bottom().round_to_pixels(p.pixels_per_point()) - pixel * 0.5,
                     row_stroke,
                 );
             }
@@ -1676,16 +1785,340 @@ impl Workstation {
             );
         }
         self.paint_track_head(ui, &p, g, MASTER_CHANNEL);
-        p.hline(
-            g.master.x_range(),
-            p.round_to_pixel_center(g.master.top() + pixel * 0.5),
-            row_stroke,
-        );
+        self.paint_reference_lane(ui, &p, g, play_x);
         p.hline(
             g.body.x_range(),
             g.body.top().round_to_pixels(p.pixels_per_point()) - pixel * 0.5,
             Stroke::new(pixel, palette.grid_ink(90)),
         );
+        let scale = p.pixels_per_point();
+        let edge = (g.timeline.right() - 1.0).round_to_pixels(scale);
+        let width = (2.0 * scale).round().max(2.0) / scale;
+        let bottom = g.reference.map_or(g.master.bottom(), |lane| lane.bottom());
+        let divider = palette.panel.lerp_to_gamma(palette.ink(MUTED), 0.28);
+        let master_edge = (g.master.top() - 1.0).round_to_pixels(scale);
+        p.rect_filled(
+            Rect::from_min_max(
+                pos2(g.master.left(), master_edge),
+                pos2(g.master.right(), master_edge + width),
+            ),
+            0,
+            divider,
+        );
+        p.rect_filled(
+            Rect::from_min_max(pos2(edge, g.body.top()), pos2(edge + width, bottom)),
+            0,
+            divider,
+        );
+    }
+
+    fn paint_reference_lane(&mut self, ui: &mut Ui, painter: &Painter, g: &Geometry, play_x: f32) {
+        let (Some(row), Some(timeline)) = (g.reference, g.reference_timeline()) else {
+            return;
+        };
+        let palette = control_skin::palette(ui.ctx());
+        let p = painter.with_clip_rect(row.intersect(ui.clip_rect()));
+        let graph = p.with_clip_rect(timeline);
+        let active = self.reference_b && !self.project.reference.clips.is_empty();
+        let seam = Stroke::new(1.0_f32, palette.grid_ink(57));
+        p.rect_filled(row, 0, palette.panel.lerp_to_gamma(BLUE, 0.13));
+        graph.rect_filled(timeline, 0, palette.canvas);
+        paint_time_grid(
+            &graph,
+            g,
+            timeline,
+            self.visible_grid_step(),
+            self.grid_contrast,
+        );
+        p.hline(row.x_range(), row.top(), seam);
+        let drop = ui.interact(
+            timeline,
+            ui.id().with("reference-file-drop"),
+            Sense::click(),
+        );
+        if let Some(key) = drop.dnd_release_payload::<AssetKey>()
+            && let Some(pos) = ui.input(|input| input.pointer.hover_pos())
+        {
+            let start = self.arrange_snap(g.beat(pos.x), false, None);
+            match key.as_ref() {
+                AssetKey::File(path) => {
+                    self.load_reference(path, start);
+                }
+                AssetKey::Region(track, index) | AssetKey::Slot(track, index) => {
+                    let selection = if matches!(key.as_ref(), AssetKey::Region(..)) {
+                        Selection::Region(*track, *index)
+                    } else {
+                        Selection::Slot(*track, *index)
+                    };
+                    if let Some(clip) = self.clip(selection).cloned() {
+                        self.insert_reference_clip(clip, start);
+                    }
+                }
+                _ => {
+                    self.status = "Drag a WAV or audio clip into the reference lane".into();
+                }
+            }
+        } else if drop.dnd_hover_payload::<AssetKey>().is_some() {
+            p.rect_stroke(timeline, 1, Stroke::new(1.0_f32, BLUE), StrokeKind::Inside);
+        } else if drop.clicked()
+            && let Some(pos) = drop.interact_pointer_pos()
+        {
+            self.reference_focused = true;
+            self.reference_selected = None;
+            self.arrange_seek(Some(
+                g.beat(pos.x)
+                    .clamp(0.0, MAX_BEAT - crate::project::MIN_BEATS),
+            ));
+        }
+        text(
+            &p,
+            pos2(timeline.right() + 12.0, row.center().y),
+            Align2::LEFT_CENTER,
+            "Reference",
+            13.0,
+            if active { BLUE } else { TEXT },
+        );
+        if row.height() >= MIX_BUTTON_HEIGHT + 10.0 {
+            let centers = [115.0, 162.0, 207.0].map(|offset| timeline.right() + offset);
+            let diameter = MIX_KNOB_DIAMETER;
+            let face = if row.height() >= MIX_KNOB_WITH_LABEL + 12.0 {
+                RotaryFace::Knob
+            } else {
+                RotaryFace::Value
+            };
+            let knob_y = row.center().y - 6.5;
+            let dial = |index: usize| match face {
+                RotaryFace::Knob => {
+                    Rect::from_center_size(pos2(centers[index], knob_y), vec2(diameter, diameter))
+                }
+                RotaryFace::Value => Rect::from_center_size(
+                    pos2(centers[index], row.center().y),
+                    vec2(42.0, MIX_BUTTON_HEIGHT),
+                ),
+            };
+            let mut gain = self.project.reference.gain;
+            let mut channel = self.project.reference.channel;
+            let mut mono = self.project.reference.mono;
+            for x in [centers[0] - 23.0, centers[0] + 22.0, centers[1] + 22.0] {
+                p.vline(x, row.top() + 6.0..=row.bottom() - 6.0, seam);
+            }
+            gain_dial(
+                ui,
+                dial(0),
+                ui.id().with("reference-volume"),
+                &mut gain,
+                BLUE,
+                face,
+            );
+            let isolator = reference_isolator(
+                ui,
+                dial(1),
+                ui.id().with("reference-isolator"),
+                &mut channel,
+                face,
+            );
+            if face == RotaryFace::Knob {
+                for (center, label) in [
+                    (centers[0], gain_label(gain)),
+                    (centers[1], isolator.to_owned()),
+                ] {
+                    control_skin::centered_label(
+                        &p,
+                        Rect::from_min_size(
+                            pos2(center - 21.0, knob_y + diameter * 0.5),
+                            vec2(42.0, 13.0),
+                        ),
+                        &label,
+                        10.0,
+                        TEXT,
+                    );
+                }
+            }
+            if mix_switch(
+                ui,
+                Rect::from_center_size(
+                    pos2(centers[2], row.center().y),
+                    vec2(40.0, MIX_BUTTON_HEIGHT),
+                ),
+                ui.id().with("reference-mono"),
+                "Mono",
+                mono,
+                BLUE,
+                "Fold the reference to mono in Center mode",
+            ) {
+                mono = !mono;
+            }
+            if (gain, channel, mono)
+                != (
+                    self.project.reference.gain,
+                    self.project.reference.channel,
+                    self.project.reference.mono,
+                )
+            {
+                self.gesture();
+                self.project.reference.gain = gain;
+                self.project.reference.channel = channel;
+                self.project.reference.mono = mono;
+            }
+        }
+
+        if self.project.reference.clips.is_empty() {
+            text(
+                &graph,
+                timeline.left_center() + vec2(12.0, 0.0),
+                Align2::LEFT_CENTER,
+                "Drop WAV files or audio clips here",
+                12.0,
+                MUTED,
+            );
+        }
+        for index in 0..self.project.reference.clips.len() {
+            let Some(reference) = self.project.reference.clips.get(index).cloned() else {
+                break;
+            };
+            let end = reference.end(self.project.tempo);
+            let bounds = g.paint_clip_rect(&graph, timeline, reference.start, end);
+            let visible = bounds.intersect(timeline);
+            if !visible.is_positive() {
+                continue;
+            }
+            let mut clip = Clip::new(
+                reference.name.clone(),
+                end - reference.start,
+                Source::Audio {
+                    frames: reference.frames.clone(),
+                    rate: reference.rate,
+                },
+            );
+            clip.offset = reference.offset as f64 / f64::from(reference.rate);
+            block(
+                &graph,
+                bounds,
+                &clip,
+                BLUE,
+                self.reference_selected == Some(index),
+                self.project.tempo,
+                1.0,
+                ARRANGEMENT_TITLE_HEIGHT,
+            );
+            let grip = ui.interact(
+                visible,
+                ui.id().with(("reference-clip", index)),
+                Sense::click_and_drag(),
+            );
+            let edge_at = |x: f32| {
+                let edge = (bounds.width() * 0.25).min(7.0);
+                if x - bounds.left() <= edge {
+                    Some(Edge::Left)
+                } else if bounds.right() - x <= edge {
+                    Some(Edge::Right)
+                } else {
+                    None
+                }
+            };
+            if let Some(pos) = grip.hover_pos() {
+                ui.ctx().set_cursor_icon(if edge_at(pos.x).is_some() {
+                    CursorIcon::ResizeHorizontal
+                } else {
+                    CursorIcon::Grab
+                });
+            }
+            if grip.clicked() || grip.secondary_clicked() || grip.drag_started() {
+                self.reference_focused = true;
+                self.reference_selected = Some(index);
+                if !grip.drag_started()
+                    && let Some(pos) = ui.input(|input| input.pointer.interact_pos())
+                {
+                    let beat = self.arrange_snap(
+                        g.beat(pos.x),
+                        ui.input(|input| input.modifiers.alt),
+                        None,
+                    );
+                    self.arrange_seek(Some(beat.clamp(0.0, MAX_BEAT - crate::project::MIN_BEATS)));
+                }
+            }
+            if grip.drag_started() {
+                let edge = ui
+                    .input(|input| input.pointer.press_origin())
+                    .and_then(|pos| edge_at(pos.x));
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(grip.id, (reference.clone(), edge)));
+            }
+            if (grip.dragged() || grip.drag_stopped())
+                && let Some(delta) = grip.total_drag_delta()
+                && let Some((base, edge)) = ui.ctx().data(|data| {
+                    data.get_temp::<(crate::project::ReferenceAudio, Option<Edge>)>(grip.id)
+                })
+            {
+                if grip.dragged() {
+                    ui.ctx().set_cursor_icon(if edge.is_some() {
+                        CursorIcon::ResizeHorizontal
+                    } else {
+                        CursorIcon::Grabbing
+                    });
+                }
+                let shift = f64::from(delta.x / g.zoom);
+                let bypass = ui.input(|input| input.modifiers.alt);
+                let source_unit = self.project.tempo / (60.0 * f64::from(base.rate));
+                let mut next = base.clone();
+                match edge {
+                    Some(Edge::Left) => {
+                        let target = self.arrange_snap(base.start + shift, bypass, None).max(0.0);
+                        let frames = ((target - base.start) / source_unit).round() as isize;
+                        let earliest = (base.start / source_unit).floor() as usize;
+                        let frames = frames.clamp(
+                            -(base.offset.min(earliest) as isize),
+                            base.length as isize - 1,
+                        );
+                        next.start = (base.start + frames as f64 * source_unit).max(0.0);
+                        next.offset = (base.offset as isize + frames) as usize;
+                        next.length = (base.length as isize - frames) as usize;
+                    }
+                    Some(Edge::Right) => {
+                        let target = self
+                            .arrange_snap(base.end(self.project.tempo) + shift, bypass, None)
+                            .min(MAX_BEAT);
+                        next.length = base
+                            .frame_at_beat(target, self.project.tempo)
+                            .clamp(1, base.frames.len() - base.offset);
+                    }
+                    None => {
+                        next.start = self
+                            .arrange_snap(base.start + shift, bypass, None)
+                            .clamp(0.0, MAX_BEAT - crate::project::MIN_BEATS)
+                    }
+                }
+                if (next.start, next.offset, next.length)
+                    != (reference.start, reference.offset, reference.length)
+                {
+                    self.gesture();
+                    self.project.reference.clips[index] = next;
+                }
+            }
+            grip.context_menu(|ui| {
+                for (label, key) in [
+                    ("Split at cursor", egui::Key::E),
+                    ("Cut", egui::Key::X),
+                    ("Copy", egui::Key::C),
+                    ("Duplicate", egui::Key::D),
+                    ("Delete", egui::Key::Delete),
+                ] {
+                    if text_button(ui, label).clicked() {
+                        self.reference_selected = Some(index);
+                        self.reference_edit(ui.ctx(), key);
+                        ui.close();
+                        break;
+                    }
+                }
+            });
+        }
+        if self.playing() {
+            graph.vline(
+                play_x,
+                timeline.y_range(),
+                Stroke::new(1.0_f32, self.playhead_ink()),
+            );
+        }
     }
 
     pub(super) fn arrange_cursor_status(&self) -> String {
@@ -1902,7 +2335,9 @@ impl Workstation {
         let floor = g.ruler.bottom();
         let lo = g.x(start);
         let hi = g.x(end);
-        let ink = if self.project.loop_on {
+        let ink = if self.arrange.loop_focused {
+            palette.ink(TEXT)
+        } else if self.project.loop_on {
             palette.focus_border()
         } else {
             palette.shell.lerp_to_gamma(MUTED, 0.50)
@@ -1913,7 +2348,13 @@ impl Workstation {
             p.rect(
                 brace,
                 1,
-                ink.gamma_multiply(if self.project.loop_on { 0.27 } else { 0.12 }),
+                ink.gamma_multiply(if self.arrange.loop_focused {
+                    0.4
+                } else if self.project.loop_on {
+                    0.27
+                } else {
+                    0.12
+                }),
                 Stroke::new(1.0_f32, ink),
                 StrokeKind::Inside,
             );
@@ -2062,7 +2503,7 @@ impl Workstation {
 
     fn paint_track_head(&mut self, ui: &mut Ui, p: &Painter, g: &Geometry, t: usize) {
         let master = t == MASTER_CHANNEL;
-        let row = g.channel_row(t);
+        let row = g.channel_row(t).round_to_pixels(p.pixels_per_point());
         let head = Rect::from_min_size(
             pos2(g.timeline.right(), row.top()),
             vec2(HEAD, row.height()),
@@ -2081,34 +2522,31 @@ impl Workstation {
                 (track.gain, track.pan, track.mute, track.solo)
             });
         let original = (gain, pan, mute, solo);
-        let index = if master { self.project.tracks.len() } else { t };
         let selected = if master {
             self.device_master
         } else {
             !self.device_master && self.track == t
         };
         let background = if selected {
-            palette.selected().lerp_to_gamma(color, 0.18)
-        } else if index.is_multiple_of(2) {
-            palette.shell
+            palette.selected().lerp_to_gamma(color, 0.48)
         } else {
-            palette.panel
+            palette
+                .shell
+                .lerp_to_gamma(color, if master { 0.15 } else { 0.29 })
+        };
+        let control_fill = background.lerp_to_gamma(palette.panel, 0.54);
+        let divider = if palette.bright() {
+            control_fill.lerp_to_gamma(Color32::BLACK, 0.16)
+        } else {
+            control_fill.lerp_to_gamma(palette.ink(MUTED), 0.22)
         };
         p.rect_filled(head, 0, background);
-        p.vline(
-            head.left() + 0.5,
-            head.y_range(),
-            Stroke::new(
-                if selected { 2.0_f32 } else { 1.0_f32 },
-                if selected { color } else { LINE },
-            ),
-        );
         if !master {
             let pixel = 1.0 / p.pixels_per_point();
             p.hline(
                 head.x_range(),
                 p.round_to_pixel_center(head.bottom() - pixel * 0.5),
-                Stroke::new(pixel, palette.grid_ink(39)),
+                Stroke::new(pixel, divider),
             );
         }
         let mut child = ui.new_child(
@@ -2118,12 +2556,28 @@ impl Workstation {
         );
         child.set_clip_rect(head_area);
         let origin = head.min;
-        let spacious = row.height() >= 79.0;
-        let title_y = if spacious { 20.0 } else { 16.0 };
-        let controls_y = if spacious { 38.0 } else { 28.0 };
-        let control_h = if spacious { 24.0 } else { 18.0 };
+        let title = row_title_rect(&p, head, TRACK_TITLE_HEIGHT);
+        let control_top = title.bottom() - origin.y;
+        let show_meter = row.height() >= 74.0;
+        let meter_band_height = 15.0;
+        let control_bottom = if show_meter {
+            row.height() - meter_band_height
+        } else {
+            row.height() - 5.0
+        };
+        let height = control_bottom - control_top;
+        let face = if height >= MIX_KNOB_WITH_LABEL {
+            Some(RotaryFace::Knob)
+        } else if height >= MIX_BUTTON_HEIGHT + 2.0 {
+            Some(RotaryFace::Value)
+        } else {
+            None
+        };
+        let title_only = master && face.is_none();
+        let title = if title_only { head } else { title };
+        let title_y = title.center().y - origin.y;
         let header =
-            Rect::from_min_size(origin + vec2(28.0, 2.0), vec2(HEAD - 31.0, title_y + 11.0))
+            Rect::from_min_size(origin + vec2(28.0, 2.0), vec2(HEAD - 71.0, title_y + 10.0))
                 .intersect(head_area);
         let response = child.interact(header, child.id().with("name"), Sense::click());
         if master {
@@ -2143,14 +2597,14 @@ impl Workstation {
                 self.show_detail(DetailPane::Devices, false);
             }
             response
-                .on_hover_text(&name)
+                .info_tip(&name)
                 .context_menu(|ui| self.track_menu(ui, t));
         }
 
         let fold = Rect::from_min_size(origin + vec2(5.0, title_y - 11.0), vec2(22.0, 22.0))
             .intersect(head_area);
         let control = child.interact(fold, child.id().with("fold"), Sense::click());
-        let folded = row.height() < 47.0;
+        let folded = face.is_none();
         let c = origin + vec2(15.0, title_y);
         let caret = if folded {
             [(-2.0, -3.5), (2.0, 0.0), (-2.0, 3.5)]
@@ -2162,63 +2616,166 @@ impl Workstation {
             Stroke::new(1.25_f32, MUTED),
         ));
         if control
-            .on_hover_text("Fold or unfold · Alt-click all tracks")
+            .info_tip("Fold or unfold · Alt-click all tracks")
             .clicked()
         {
             self.arrange.fit_height = false;
             let value = if folded { ROW } else { MIN_ROW };
             if ui.input(|i| i.modifiers.alt) {
                 self.arrange.heights.fill(value);
-                self.arrange.master_height = value;
+                self.arrange_set_master_height(value);
             } else if master {
-                self.arrange.master_height = value;
+                self.arrange_set_master_height(value);
             } else {
                 self.arrange.heights[t] = value;
             }
         }
-        let available =
-            Rect::from_min_max(head_area.min, pos2(head.right() - 45.0, head_area.bottom()));
-        text(
-            &p.with_clip_rect(available),
-            origin + vec2(29.0, title_y),
-            Align2::LEFT_CENTER,
-            name,
-            if spacious { 14.0 } else { 13.0 },
-            TEXT,
-        );
-        if !master && instrument.is_none() {
-            let arm =
-                Rect::from_min_size(origin + vec2(HEAD - 40.0, title_y - 11.0), vec2(27.0, 22.0))
-                    .intersect(head_area);
-            if arm.is_positive()
-                && mix_switch(
-                    &child,
-                    arm,
-                    child.id().with("arm-audio"),
-                    "R",
-                    self.armed_input == Some(t),
-                    CORAL,
-                    "Record arm · input routing is in Devices",
-                )
-            {
-                self.arm_input(t);
-            }
-        } else {
-            text(
-                &p,
-                pos2(head.right() - 11.0, head.top() + title_y),
-                Align2::RIGHT_CENTER,
-                if master { "OUT" } else { "MIDI" },
-                9.3,
-                MUTED,
+        let bounced = self
+            .project
+            .bounces
+            .iter()
+            .any(|origin| origin.rendered == t);
+        let title_right = head.right() - if bounced { 62.0 } else { 45.0 };
+        row_title_text(&p, title.with_max_x(title_right), &name, 29.0, 13.0);
+        if bounced {
+            let badge = Rect::from_center_size(
+                pos2(head.right() - 52.0, title.center().y),
+                vec2(12.0, 15.0),
             );
+            p.text(
+                badge.center(),
+                egui::Align2::CENTER_CENTER,
+                "B",
+                egui::FontId::monospace(10.0),
+                palette.ink(MUTED),
+            );
+            child
+                .interact(
+                    badge.intersect(head_area),
+                    child.id().with("bounce-source"),
+                    Sense::hover(),
+                )
+                .info_tip("Bounce with recoverable source");
         }
-        if !folded {
-            let rect = |x, y, w, h| Rect::from_min_size(origin + vec2(x, y), vec2(w, h));
-            if !master {
+        if !title_only {
+            row_title_divider(&p, title, divider);
+        }
+        let rect = |x, y, w, h| Rect::from_min_size(origin + vec2(x, y), vec2(w, h));
+        let seam = Stroke::new(1.0 / p.pixels_per_point(), divider);
+        let number = (!master).then(|| {
+            let badge = rect(HEAD - 38.0, title_y - 10.0, 28.0, 20.0);
+            let response = child
+                .interact(
+                    badge.intersect(head_area),
+                    child.id().with("channel-number"),
+                    Sense::click(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.clicked() {
+                mute = !mute;
+            }
+            (badge, response)
+        });
+        let has_arm = !master && instrument.is_none();
+        if let Some(face) = face {
+            let strip = rect(
+                1.0,
+                control_top,
+                HEAD - 1.0,
+                (row.height() - control_top).max(0.0),
+            );
+            p.rect_filled(strip, 0, control_fill);
+            let button_h = MIX_BUTTON_HEIGHT;
+            let button_y = control_top + (height - button_h) * 0.5;
+            let group_edge = if master { 127.0 } else { 104.0 };
+            p.vline(
+                origin.x + group_edge,
+                strip.top()..=origin.y + control_bottom,
+                seam,
+            );
+            if master {
+                let full = face == RotaryFace::Knob;
+                let position = if full {
+                    control_top + (height - 44.0) * 0.5
+                } else {
+                    button_y
+                };
+                let (dim_width, mono_width, ab_width) = if full {
+                    (34.0, 42.0, 33.0)
+                } else {
+                    (29.0, 35.0, 27.0)
+                };
+                let dim_x = 6.0;
+                let mono_x = dim_x + dim_width + 3.0;
+                let ab_x = mono_x + mono_width + 3.0;
                 if mix_switch(
                     &child,
-                    rect(11.0, controls_y, 26.0, control_h),
+                    rect(dim_x, position, dim_width, button_h),
+                    child.id().with("dim"),
+                    "DIM",
+                    self.monitor_dim,
+                    AMBER,
+                    &format!("DIM monitoring by {:.0} dB", -self.monitor_dim_db),
+                ) {
+                    self.monitor_dim = !self.monitor_dim;
+                }
+                if mix_switch(
+                    &child,
+                    rect(mono_x, position, mono_width, button_h),
+                    child.id().with("mono"),
+                    "Mono",
+                    self.monitor_mono,
+                    BLUE,
+                    "Check the Master mix in mono · The reference stays stereo",
+                ) {
+                    self.monitor_mono = !self.monitor_mono;
+                }
+                let b = self.reference_b && !self.project.reference.clips.is_empty();
+                if mix_switch(
+                    &child,
+                    rect(ab_x, position, ab_width, button_h),
+                    child.id().with("reference-ab"),
+                    if b { "B" } else { "A/B" },
+                    b,
+                    BLUE,
+                    "A/B monitor source · A is the mix · B is the dry reference",
+                ) {
+                    if !self.project.reference.clips.is_empty() {
+                        self.reference_b = !b;
+                    } else {
+                        self.reference_visible = true;
+                    }
+                }
+                let arrow = if full {
+                    rect(ab_x, position + button_h + 3.0, ab_width, 18.0)
+                } else {
+                    rect(ab_x + ab_width + 3.0, position, 20.0, button_h)
+                };
+                if mix_switch(
+                    &child,
+                    arrow,
+                    child.id().with("reference-lane"),
+                    "",
+                    self.reference_visible,
+                    BLUE,
+                    "Show or hide the reference lane",
+                ) {
+                    self.reference_visible = !self.reference_visible;
+                }
+                let c = arrow.center();
+                let direction = if self.reference_visible { -1.0 } else { 1.0 };
+                p.add(egui::Shape::line(
+                    vec![
+                        c + vec2(-4.0, -2.0 * direction),
+                        c + vec2(0.0, 2.0 * direction),
+                        c + vec2(4.0, -2.0 * direction),
+                    ],
+                    Stroke::new(1.3_f32, if self.reference_visible { BLUE } else { TEXT }),
+                ));
+            } else {
+                if mix_switch(
+                    &child,
+                    rect(7.0, button_y, 28.0, button_h),
                     child.id().with("mute"),
                     "M",
                     mute,
@@ -2229,7 +2786,7 @@ impl Workstation {
                 }
                 if mix_switch(
                     &child,
-                    rect(41.0, controls_y, 26.0, control_h),
+                    rect(38.0, button_y, 28.0, button_h),
                     child.id().with("solo"),
                     "S",
                     solo,
@@ -2238,74 +2795,169 @@ impl Workstation {
                 ) {
                     solo = !solo;
                 }
+                if has_arm
+                    && mix_switch(
+                        &child,
+                        rect(69.0, button_y, 28.0, button_h),
+                        child.id().with("arm-audio"),
+                        "R",
+                        self.armed_input == Some(t),
+                        CORAL,
+                        "Record arm · Input routing is in Devices",
+                    )
+                {
+                    self.arm_input(t);
+                }
             }
+            let split = if master { 179.0 } else { 166.0 };
+            let level_x = (group_edge + split) * 0.5;
+            let second_x = (split + HEAD) * 0.5;
+            let diameter = MIX_KNOB_DIAMETER;
+            let top = control_top + (height - MIX_KNOB_WITH_LABEL) * 0.5;
+            let dial = |center: f32| match face {
+                RotaryFace::Knob => rect(center - diameter * 0.5, top, diameter, diameter),
+                RotaryFace::Value => rect(center - 23.0, button_y, 46.0, button_h),
+            };
+            let readout = |center: f32, label: String, ink| {
+                if face == RotaryFace::Knob {
+                    control_skin::centered_label(
+                        &p,
+                        rect(center - 24.0, top + diameter, 48.0, 13.0),
+                        &label,
+                        10.0,
+                        ink,
+                    );
+                }
+            };
             if self.arrange.automation {
-                self.channel_automation_picker(&child, rect(77.0, controls_y, 92.0, control_h), t);
-            } else {
-                fader(
+                let (width, center) = if master {
+                    (46.0, level_x)
+                } else {
+                    (112.0, (group_edge + HEAD) * 0.5)
+                };
+                self.channel_automation_picker(
                     &child,
-                    rect(75.0, controls_y - 1.0, 85.0, control_h + 2.0),
+                    rect(center - width * 0.5, button_y, width, button_h),
+                    t,
+                );
+            } else {
+                gain_dial(
+                    &child,
+                    dial(level_x),
                     child.id().with("level"),
                     &mut gain,
-                    false,
                     color,
-                    if master {
-                        "Master volume"
-                    } else {
-                        "Track volume"
-                    },
+                    face,
                 );
-                text(
-                    &p,
-                    origin + vec2(187.0, controls_y + control_h * 0.5),
-                    Align2::RIGHT_CENTER,
-                    format!("{gain:.1}"),
-                    if spacious { 11.5 } else { 10.5 },
-                    MUTED,
-                );
+                readout(level_x, gain_label(gain), TEXT);
                 if !master {
+                    p.vline(
+                        origin.x + split,
+                        strip.top()..=origin.y + control_bottom,
+                        seam,
+                    );
                     pan_dial(
                         &child,
-                        rect(
-                            HEAD - 42.0,
-                            controls_y - if spacious { 5.0 } else { 2.0 },
-                            if spacious { 38.0 } else { 29.0 },
-                            if spacious { 36.0 } else { 25.0 },
-                        ),
+                        dial(second_x),
                         child.id().with("pan"),
                         &mut pan,
+                        face,
                     );
+                    readout(second_x, pan_label(pan), TEXT);
                 }
             }
-            if row.height() >= 55.0 {
-                let meter_y = if row.height() >= 88.0 {
-                    78.0
-                } else if spacious {
-                    72.0
-                } else {
-                    51.0
-                };
+            if master {
+                p.vline(
+                    origin.x + split,
+                    strip.top()..=origin.y + control_bottom,
+                    seam,
+                );
+                let before = self.monitor_trim;
+                let trim = monitor_trim_dial(
+                    &child,
+                    dial(second_x),
+                    child.id().with("monitor-trim"),
+                    &mut self.monitor_trim,
+                    face,
+                );
+                if self.library.persist_workspace
+                    && (trim.drag_stopped() || before != self.monitor_trim && !trim.dragged())
+                {
+                    crate::browser::save_workspace_value(
+                        "monitor-trim-db",
+                        &self.monitor_trim.to_string(),
+                    );
+                }
+                readout(second_x, gain_label(self.monitor_trim), BLUE);
+            }
+            if show_meter {
+                let band = rect(0.0, control_bottom, HEAD, meter_band_height);
+                p.rect_filled(band, 0, control_fill.lerp_to_gamma(palette.canvas, 0.26));
+                p.hline(band.x_range(), p.round_to_pixel_center(band.top()), seam);
+                let meter = band
+                    .shrink2(vec2(0.0, 2.0))
+                    .with_max_x(band.right() - 4.0)
+                    .round_to_pixels(p.pixels_per_point());
                 if master {
-                    self.output_meter(
-                        &child,
-                        rect(11.0, meter_y, HEAD - 24.0, if spacious { 8.0 } else { 5.0 }),
-                        false,
-                    );
+                    if self.output_meter(&child, meter, false).double_clicked() {
+                        self.select_master();
+                        self.show_detail(DetailPane::Devices, false);
+                    }
                 } else {
-                    let solo_exists = self.project.tracks.iter().any(|t| t.solo);
-                    let peak = if mute || solo_exists && !solo {
-                        0.0
+                    let solo_exists = self.project.tracks.iter().any(|track| track.solo);
+                    let peaks = if mute || solo_exists && !solo {
+                        [0.0; 2]
                     } else {
-                        self.track_peak(t)
+                        self.track_stereo(t)
                     };
-                    level_strip(
-                        &p,
-                        rect(11.0, meter_y, HEAD - 24.0, if spacious { 5.0 } else { 3.0 }),
-                        peak,
-                        false,
-                    );
+                    track_stereo_strips(&p, meter, peaks, false);
+                    child
+                        .interact(meter, child.id().with("stereo-meter"), Sense::hover())
+                        .control_info("Track Meter", "Shows the post-fader peaks for the left channel on top and the right channel below.")
+                        .value_tip(format!(
+                            "L  {} dBFS\nR  {} dBFS",
+                            dbfs_readout(peaks[0]), dbfs_readout(peaks[1]),
+                        ));
                 }
             }
+        }
+        if let Some((badge, response)) = number {
+            let on = !mute;
+            let accent = Color32::from_rgb(115, 194, 142);
+            let fill = if on {
+                accent.lerp_to_gamma(Color32::WHITE, if response.hovered() { 0.16 } else { 0.0 })
+            } else {
+                palette.recess()
+            };
+            let border = if response.has_focus() {
+                palette.focus_border()
+            } else if on {
+                accent.lerp_to_gamma(palette.control_border(), 0.28)
+            } else {
+                palette.control_border()
+            };
+            p.rect(
+                badge,
+                2,
+                fill,
+                Stroke::new(1.0_f32, border),
+                StrokeKind::Inside,
+            );
+            let ink = if on {
+                Color32::from_rgb(13, 40, 25)
+            } else {
+                TEXT
+            };
+            control_skin::centered_label(&p, badge, &(t + 1).to_string(), 12.0, ink);
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, "Track Activator")
+            });
+            response
+                .control_info(
+                    "Track Activator",
+                    "Turns this track on or off. Uses the same mute state as the M button.",
+                )
+                .value_tip(if on { "On" } else { "Off" });
         }
         if (gain, pan, mute, solo) != original {
             self.gesture();
@@ -2354,7 +3006,7 @@ impl Workstation {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, true, parameter.label())
         });
         control_skin::draw_switch(ui, rect, parameter.label(), true, ENVELOPE, &response);
-        let response = response.on_hover_text("Choose automation parameter");
+        let response = response.info_tip("Choose automation parameter");
         egui::Popup::menu(&response).show(|ui| {
             let parameters: &[_] = if track == MASTER_CHANNEL {
                 &[Parameter::Gain]
@@ -2374,7 +3026,7 @@ impl Workstation {
             }
             if !self.project.lane(track, parameter).is_empty() {
                 ui.separator();
-                if ui.button("Clear automation").clicked() {
+                if text_button(ui, "Clear automation").clicked() {
                     self.edit();
                     self.project.lane_mut(track, parameter).clear();
                     ui.close();
@@ -2463,13 +3115,17 @@ impl Workstation {
                         if single.is_some_and(|item| item != (t, i)) || !overlap(r, start, end) {
                             continue;
                         }
-                        let preview = g.rect(
-                            n,
+                        let preview = g.paint_clip_rect(
+                            p,
+                            g.rows[n],
                             r.start.max(start) + offset,
                             (r.start + r.clip.beats).min(end) + offset,
                         );
-                        p.rect_filled(preview, 3, ink.gamma_multiply(0.34));
-                        p.rect_stroke(preview, 3, Stroke::new(1.5_f32, ink), StrokeKind::Inside);
+                        if !preview.is_positive() {
+                            continue;
+                        }
+                        p.rect_filled(preview, 0, ink.gamma_multiply(0.34));
+                        p.rect_stroke(preview, 0, Stroke::new(1.5_f32, ink), StrokeKind::Inside);
                         text(
                             &p.with_clip_rect(preview.intersect(g.timeline)),
                             preview.min + vec2(5.0, 4.0),
@@ -2484,8 +3140,12 @@ impl Workstation {
             Some(Preview::Clip {
                 track, start, end, ..
             }) => {
-                let preview = g.rect(track, start, end);
-                p.rect_stroke(preview, 3, Stroke::new(1.5_f32, MINT), StrokeKind::Inside);
+                let preview = g.paint_clip_rect(p, g.rows[track], start, end);
+                if !preview.is_positive() {
+                    return;
+                }
+                let p = &p.with_clip_rect(preview);
+                p.rect_stroke(preview, 0, Stroke::new(1.5_f32, MINT), StrokeKind::Inside);
                 text(
                     p,
                     preview.left_bottom() + vec2(5.0, -4.0),
@@ -2497,7 +3157,12 @@ impl Workstation {
             }
             Some(Preview::Fade(track, index, edit)) => {
                 let region = &self.project.tracks[track].regions[index];
-                let rect = g.rect(track, region.start, region.start + region.clip.beats);
+                let rect = g.paint_clip_rect(
+                    p,
+                    g.rows[track],
+                    region.start,
+                    region.start + region.clip.beats,
+                );
                 let label = match edit.control {
                     FadeControl::Length => format!("{:.0} ms", edit.value * 1000.0),
                     FadeControl::Curve if edit.value.abs() < 0.01 => "Linear".into(),
@@ -2553,7 +3218,7 @@ fn locator_width(s: &str) -> f32 {
 
 fn fade_body(rect: Rect) -> Rect {
     Rect::from_min_max(
-        rect.left_top() + vec2(3.0, TITLE + 3.0),
+        rect.left_top() + vec2(3.0, ARRANGEMENT_TITLE_HEIGHT + 3.0),
         rect.right_bottom() - vec2(3.0, 3.0),
     )
 }
@@ -2644,6 +3309,236 @@ mod tests {
     }
 
     #[test]
+    fn adjacent_clip_edges_share_the_grid_boundaries_at_fractional_zoom() {
+        let (ctx, mut app) = setup();
+        app.origin = 0.13;
+        app.zoom = 29.73;
+        app.arrange.heights[0] = 91.55;
+        let screen = Rect::from_min_size(pos2(0.35, 0.6), vec2(1100.0, 740.0));
+        let geometry = app.arrange_geometry(screen);
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                let p = ctx.layer_painter(egui::LayerId::background());
+                let row = geometry.rows[0];
+                let left = geometry.paint_clip_rect(&p, row, 4.0, 8.0);
+                let right = geometry.paint_clip_rect(&p, row, 8.0, 12.0);
+                assert_eq!(left.right(), geometry.edge_x(&p, 8.0));
+                assert_eq!(left.right(), right.left());
+                assert_eq!(
+                    left.y_range(),
+                    row.round_to_pixels(p.pixels_per_point()).y_range()
+                );
+                let next = geometry.paint_clip_rect(&p, geometry.rows[1], 8.0, 12.0);
+                assert_eq!(next.top(), right.bottom());
+
+                let clip = Clip::new("Kick".into(), 4.0, Source::Midi(Vec::new()));
+                for bounds in [left, right] {
+                    block(
+                        &p,
+                        bounds,
+                        &clip,
+                        BLUE,
+                        false,
+                        120.0,
+                        1.0,
+                        ARRANGEMENT_TITLE_HEIGHT,
+                    );
+                }
+                let seam = right.with_max_x(right.left() + 1.0 / p.pixels_per_point());
+                assert!(ctx.graphics(|layers| {
+                    layers
+                        .get(p.layer_id())
+                        .unwrap()
+                        .all_entries()
+                        .any(|entry| {
+                            matches!(&entry.shape, egui::Shape::Rect(shape)
+                            if shape.rect == seam && entry.clip_rect == right)
+                        })
+                }));
+            },
+        );
+    }
+
+    #[test]
+    fn channel_number_toggles_mute_even_on_a_folded_track() {
+        let (ctx, mut app) = setup();
+        app.arrange.heights[0] = MIN_ROW;
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 740.0));
+        let geometry = app.arrange_geometry(screen);
+        let pos = pos2(
+            geometry.timeline.right() + HEAD - 24.0,
+            geometry.rows[0].top() + TRACK_TITLE_HEIGHT * 0.5,
+        );
+        let frame = |app: &mut Workstation, events| {
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(Frame::NONE)
+                        .show(ctx, |ui| {
+                            let p = ui.painter().clone();
+                            app.paint_track_head(ui, &p, &geometry, 0);
+                        });
+                },
+            );
+        };
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        assert!(!app.project.tracks[0].mute);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![Event::PointerMoved(pos), button(true)]);
+        frame(&mut app, vec![button(false)]);
+        assert!(app.project.tracks[0].mute);
+        app.undo(false);
+        assert!(!app.project.tracks[0].mute);
+    }
+
+    #[test]
+    fn folding_master_closes_the_reference_lane() {
+        let (ctx, mut app) = setup();
+        app.select_master();
+        app.reference_visible = true;
+        app.reference_focused = true;
+        app.reference_selected = Some(0);
+        let _ = ctx.run(
+            RawInput {
+                events: vec![Event::Key {
+                    key: Key::U,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.arrange_keys(ctx),
+        );
+        assert_eq!(app.arrange.master_height, MIN_ROW);
+        assert!(!app.reference_visible && !app.reference_focused);
+        assert!(app.reference_selected.is_none());
+    }
+
+    #[test]
+    fn clip_and_track_titles_keep_their_separate_heights_at_fractional_scaling() {
+        let (ctx, mut app) = setup();
+        ctx.set_pixels_per_point(1.25);
+        let screen = Rect::from_min_size(pos2(0.35, 0.65), vec2(1100.0, 650.0));
+        let geometry = app.arrange_geometry(screen);
+        let mut expected = None;
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| {
+                        let p = ui.painter().clone();
+                        let bounds = geometry.paint_clip_rect(&p, geometry.rows[0], 0.0, 3.0);
+                        let clip = Clip::new("Clip header".into(), 3.0, Source::Midi(Vec::new()));
+                        block(
+                            &p,
+                            bounds,
+                            &clip,
+                            BLUE,
+                            false,
+                            120.0,
+                            1.0,
+                            ARRANGEMENT_TITLE_HEIGHT,
+                        );
+                        app.paint_track_head(ui, &p, &geometry, 0);
+                        let scale = p.pixels_per_point();
+                        let y = (bounds.top() * scale).round();
+                        expected = Some((scale, y, bounds.right(), geometry.timeline.right()));
+                    });
+            },
+        );
+        let (scale, y, clip_right, track_left) = expected.unwrap();
+        assert_eq!(scale, 1.25);
+        let divider =
+            |shape: &egui::epaint::ClippedShape, edge: f32, right: bool, title_height: f32| {
+                matches!(&shape.shape, egui::Shape::Rect(rect) if
+                   ((if right { rect.rect.right() } else { rect.rect.left() }) - edge).abs() < 0.001
+                && (rect.rect.bottom() * scale - y - (title_height * scale).round()).abs() < 0.001
+                && (rect.rect.height() * scale - 1.0).abs() < 0.001)
+            };
+        assert!(output.shapes.iter().any(|shape| divider(
+            shape,
+            clip_right,
+            true,
+            ARRANGEMENT_TITLE_HEIGHT
+        )));
+        assert!(output.shapes.iter().any(|shape| divider(
+            shape,
+            track_left,
+            false,
+            TRACK_TITLE_HEIGHT
+        )));
+    }
+
+    #[test]
+    fn channel_controls_keep_their_size_then_switch_to_fields_and_hide() {
+        let (ctx, mut app) = setup();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 740.0));
+        for (height, control_size) in [
+            (120.0, Some(vec2(33.0, 33.0))),
+            (98.0, Some(vec2(33.0, 33.0))),
+            (66.0, Some(vec2(46.0, 23.0))),
+            (MIN_ROW, None),
+        ] {
+            app.arrange.heights[0] = height;
+            app.arrange.master_height = height;
+            for pass in 0..2 {
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default()
+                            .frame(Frame::NONE)
+                            .show(ctx, |ui| {
+                                let geometry = app.arrange_geometry(screen);
+                                for (track, secondary, button) in
+                                    [(0, "pan", "mute"), (MASTER_CHANNEL, "monitor-trim", "dim")]
+                                {
+                                    let painter = ui.painter().clone();
+                                    app.paint_track_head(ui, &painter, &geometry, track);
+                                    let channel =
+                                        ui.id().with(egui::Id::new(("arrange-track", track)));
+                                    let size = |name| {
+                                        ctx.read_response(channel.with(name)).map(|r| r.rect.size())
+                                    };
+                                    if pass == 1 {
+                                        assert_eq!(size("level"), control_size);
+                                        assert_eq!(size(secondary), control_size);
+                                        assert_eq!(
+                                            size(button).map(|size| size.y),
+                                            control_size.map(|_| MIX_BUTTON_HEIGHT)
+                                        );
+                                    }
+                                }
+                            });
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
     fn arrangement_cursor_matches_the_edit_under_the_pointer() {
         let (ctx, mut app) = setup();
         let geometry = app.arrange_geometry(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 740.0)));
@@ -2654,6 +3549,12 @@ mod tests {
             pass(&ctx, app, Modifiers::NONE, vec![Event::PointerMoved(at)])
         };
         assert_eq!(hover(&mut app, body), CursorIcon::Default);
+        let pan = Modifiers::CTRL | Modifiers::COMMAND | Modifiers::ALT;
+        assert_eq!(pass(&ctx, &mut app, pan, vec![]), CursorIcon::Grab);
+        assert_eq!(
+            pass(&ctx, &mut app, Modifiers::NONE, vec![]),
+            CursorIcon::Default
+        );
         assert_eq!(hover(&mut app, title), CursorIcon::Grab);
         app.arrange
             .parameters
@@ -3085,7 +3986,7 @@ mod tests {
             &ctx,
             &mut app,
             Modifiers::COMMAND,
-            vec![Event::Paste("Tandem Arrangement selection".into())],
+            vec![Event::Paste("Nouregen Arrangement selection".into())],
         );
         assert!(
             app.project.tracks[1]

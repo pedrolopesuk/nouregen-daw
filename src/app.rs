@@ -52,6 +52,26 @@ struct Recording {
 
 pub(crate) const UI_SCALES: [u16; 4] = [100, 110, 125, 140];
 
+fn file_name(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .take(80)
+        .map(|character| {
+            if character.is_control() || "<>:\"/\\|?*".contains(character) {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect();
+    let safe = safe.trim().trim_end_matches('.');
+    if safe.is_empty() {
+        "Untitled".into()
+    } else {
+        safe.into()
+    }
+}
+
 pub struct Workstation {
     pub project: Project,
     pub(crate) assistant: crate::assistant::Chat,
@@ -81,6 +101,15 @@ pub struct Workstation {
     pub(crate) show_device_parameters: bool,
     pub(crate) preferences: Option<crate::view::Preferences>,
     pub(crate) audio_output: OutputSettings,
+    pub(crate) monitor_trim: f32,
+    pub(crate) monitor_dim_db: f32,
+    pub(crate) monitor_dim: bool,
+    pub(crate) monitor_mono: bool,
+    pub(crate) reference_b: bool,
+    pub(crate) reference_visible: bool,
+    pub(crate) reference_focused: bool,
+    pub(crate) reference_selected: Option<usize>,
+    pub(crate) reference_clipboard: Option<project::ReferenceAudio>,
     pub(crate) launch_quantization: f64,
     pub(crate) default_input: Option<String>,
     pub(crate) ui_scale: u16,
@@ -115,6 +144,19 @@ pub struct Workstation {
     sync: bool,
     audio_fade_draft: Option<(usize, usize, arranger::FadeEdit)>,
     job: Option<Receiver<String>>,
+    pub(crate) render_job: Option<(std::sync::Arc<engine::RenderProgress>, std::time::Instant)>,
+    pub(crate) render_preferences: engine::RenderPreferences,
+    pub(crate) export_options: engine::ExportOptions,
+    pub(crate) bounce_dialog: Option<engine::BounceOptions>,
+    bounce_job: Option<(
+        u64,
+        engine::BounceOptions,
+        Receiver<Result<Vec<engine::Bounced>, String>>,
+    )>,
+    render_background: Option<(u64, Arc<engine::RenderProgress>, Receiver<bool>)>,
+    render_background_done: Option<u64>,
+    render_idle_since: std::time::Instant,
+    pub(crate) audio_export: Option<engine::AudioExport>,
     consolidation: Option<(u64, Receiver<Consolidation>)>,
     pub(crate) revision: u64,
     recording: Option<Recording>,
@@ -140,6 +182,7 @@ impl Workstation {
             Err(error) => (None, format!("Audio unavailable · {error}")),
         };
         let mut app = Self::with_project(project, engine, status);
+        app.render_preferences = engine::RenderPreferences::load();
         app.library = Browser::new(true);
         app.library_width = browser::saved_width();
         app.clip_inspector_width = browser::workspace_value("clip-inspector-width")
@@ -150,6 +193,14 @@ impl Workstation {
             .filter(|value| (0.0..=2.0).contains(value))
             .unwrap_or(1.0);
         app.audio_output = preferred;
+        app.monitor_dim_db = browser::workspace_value("monitor-dim-db")
+            .and_then(|value| value.parse().ok())
+            .filter(|value| (-60.0..=-1.0).contains(value))
+            .unwrap_or(-17.0);
+        app.monitor_trim = browser::workspace_value("monitor-trim-db")
+            .and_then(|value| value.parse().ok())
+            .filter(|value| (-60.0..=0.0).contains(value))
+            .unwrap_or(0.0);
         app.launch_quantization = browser::workspace_value("launch-quantization")
             .and_then(|value| value.parse::<f64>().ok())
             .filter(|value| [0.0, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0].contains(value))
@@ -200,7 +251,7 @@ impl Workstation {
 
     fn refresh_window_title(&mut self, ctx: &Context) {
         let title = format!(
-            "{}{} — Tandem",
+            "{}{} — Nouregen",
             self.project.name,
             if self.dirty { " *" } else { "" }
         );
@@ -237,7 +288,17 @@ impl Workstation {
                 DELETE if self.view == View::Arrangement => self.arrange_delete(),
                 DELETE => self.delete_clip(),
                 LOOP_SELECTION if self.view == View::Arrangement => self.arrange_loop(),
+                SELECT_LOOP if self.view == View::Arrangement => self.select_loop_material(),
                 CONSOLIDATE if self.view == View::Arrangement => self.arrange_consolidate(),
+                BOUNCE => self.open_bounce(false),
+                QUICK_BOUNCE => self.open_bounce(true),
+                BOUNCE_NEW_TRACK if self.view == View::Arrangement => {
+                    self.start_bounce(engine::BounceOptions {
+                        disable_source: false,
+                        ..self.render_preferences.bounce
+                    })
+                }
+                RESTORE_BOUNCE if self.view == View::Arrangement => self.restore_bounce(),
                 INSERT_SILENCE if self.view == View::Arrangement => {
                     self.arrange.silence = Some(self.arrange_selected_span().map_or(4.0, |span| {
                         let (a, b) = span.bounds();
@@ -297,11 +358,18 @@ impl Workstation {
     }
 
     pub(crate) fn with_project(project: Project, engine: Option<Engine>, status: String) -> Self {
+        let reference_visible = !project.reference.clips.is_empty();
         let selection = project
             .tracks
             .first()
             .and_then(|t| t.regions.first())
             .map(|_| Selection::Region(0, 0));
+        let mut export_options = engine::ExportOptions::default();
+        if let Some(rate) = engine.as_ref().map(|device| device.rate)
+            && engine::EXPORT_RATES.contains(&rate)
+        {
+            export_options.rate = rate;
+        }
         Self {
             project,
             assistant: Default::default(),
@@ -331,6 +399,15 @@ impl Workstation {
             show_device_parameters: true,
             preferences: None,
             audio_output: OutputSettings::default(),
+            monitor_trim: 0.0,
+            monitor_dim_db: -17.0,
+            monitor_dim: false,
+            monitor_mono: false,
+            reference_b: false,
+            reference_visible,
+            reference_focused: false,
+            reference_selected: None,
+            reference_clipboard: None,
             launch_quantization: 4.0,
             default_input: None,
             ui_scale: 100,
@@ -365,6 +442,15 @@ impl Workstation {
             sync: false,
             audio_fade_draft: None,
             job: None,
+            render_job: None,
+            render_preferences: engine::RenderPreferences::default(),
+            export_options,
+            bounce_dialog: None,
+            bounce_job: None,
+            render_background: None,
+            render_background_done: None,
+            render_idle_since: std::time::Instant::now(),
+            audio_export: None,
             consolidation: None,
             revision: 0,
             recording: None,
@@ -442,6 +528,7 @@ impl Workstation {
     }
 
     pub fn select(&mut self, selection: Selection) {
+        self.arrange.loop_focused = false;
         self.device_master = false;
         if self.selection != Some(selection) {
             self.pitch_shift = 0;
@@ -473,6 +560,19 @@ impl Workstation {
     }
 
     pub fn command(&mut self, command: Command) {
+        if matches!(
+            command,
+            Command::Play | Command::PlayTo(..) | Command::Launch(..) | Command::Scene(..)
+        ) && !self.render_preferences.background_during_playback
+            && let Some((_, job, _)) = &self.render_background
+        {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if matches!(command, Command::Play | Command::PlayTo(..))
+            && let Some(proposal) = &mut self.assistant.proposal
+        {
+            proposal.preview.stop();
+        }
         if self.is_recording() {
             if matches!(command, Command::Stop) {
                 self.finish_recording();
@@ -519,6 +619,10 @@ impl Workstation {
     }
 
     fn changed(&mut self) {
+        self.render_idle_since = std::time::Instant::now();
+        if let Some((_, job, _)) = &self.render_background {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.revision = self.revision.wrapping_add(1);
         self.sync = true;
         self.dirty = true;
@@ -536,6 +640,7 @@ impl Workstation {
     }
 
     pub fn undo(&mut self, redo: bool) {
+        self.reference_selected = None;
         self.floating_effect = None;
         self.finish_recording();
         self.stop_input_monitor();
@@ -557,13 +662,33 @@ impl Workstation {
             self.midi.preview = None;
             self.midi.edit = None;
             self.arrange.range = None;
+            self.arrange.loop_focused = false;
             self.arrange.cursor.track = self.track;
             self.changed();
         }
     }
 
     fn replace(&mut self, project: Project, path: Option<PathBuf>) {
+        if let Some((_, job, _)) = &self.render_background {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.render_background_done = None;
+        self.render_idle_since = std::time::Instant::now();
         self.assistant.reset();
+        self.reference_b = false;
+        self.reference_visible = !project.reference.clips.is_empty();
+        self.reference_selected = None;
+        self.reference_focused = false;
+        self.audio_export = None;
+        self.bounce_dialog = None;
+        if self.bounce_job.is_some()
+            && let Some((job, _)) = &self.render_job
+        {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(engine) = &self.engine {
+            engine.meter.master_meter.reset();
+        }
         self.plugin_windows.clear();
         self.floating_effect = None;
         self.revision = self.revision.wrapping_add(1);
@@ -593,6 +718,9 @@ impl Workstation {
     }
 
     fn poll_assistant(&mut self) {
+        if let Some(proposal) = &mut self.assistant.proposal {
+            proposal.preview.poll();
+        }
         let Some((revision, result)) = self.assistant.poll() else {
             return;
         };
@@ -612,6 +740,9 @@ impl Workstation {
             }
         };
         if completion.changes.is_empty() {
+            self.assistant.question = completion
+                .choices
+                .map(|choices| (self.assistant.mode, choices));
             self.assistant
                 .push_reply(completion.reply, Vec::new(), false);
             return;
@@ -632,6 +763,7 @@ impl Workstation {
             project: completion.project,
             revision,
             message,
+            preview: Default::default(),
         });
         self.assistant.restore_confirmation = None;
         self.assistant.note = "Review the proposed edits".into();
@@ -723,6 +855,9 @@ impl Workstation {
         self.edit();
         self.project = project;
         if boot {
+            if let Some(engine) = &self.engine {
+                engine.meter.master_meter.reset();
+            }
             self.path = None;
             self.selection = None;
             self.arrange = Arranger::default();
@@ -790,7 +925,7 @@ impl Workstation {
             return;
         }
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Tandem project", &["tandem"])
+            .add_filter("Nouregen project", &["nouregen", "tandem"])
             .pick_file()
         else {
             return;
@@ -809,10 +944,13 @@ impl Workstation {
         let path = if !save_as && self.path.is_some() {
             self.path.clone()
         } else {
-            rfd::FileDialog::new()
-                .add_filter("Tandem project", &["tandem"])
-                .set_file_name("Project.tandem")
-                .save_file()
+            let mut dialog = rfd::FileDialog::new()
+                .add_filter("Nouregen project", &["nouregen"])
+                .set_file_name(format!("{}.nouregen", file_name(&self.project.name)));
+            if let Some(directory) = self.path.as_deref().and_then(std::path::Path::parent) {
+                dialog = dialog.set_directory(directory);
+            }
+            dialog.save_file()
         };
         let Some(path) = path else {
             return;
@@ -837,31 +975,386 @@ impl Workstation {
     }
 
     pub fn export(&mut self) {
-        if self.job.is_some() {
+        if self.render_job.is_some() || self.audio_export.is_some() {
             return;
         }
         if self.project.end() == 0.0 {
             self.status = "Add a clip to the arrangement before exporting".into();
             return;
         }
-        let Some(path) = rfd::FileDialog::new()
-            .add_filter("WAV audio", &["wav"])
-            .set_file_name("Mixdown.wav")
-            .save_file()
-        else {
+        let (start, end) = if self.view == View::Arrangement {
+            self.arrange_selected_span()
+                .map_or((0.0, self.project.end()), |span| span.bounds())
+        } else {
+            (0.0, self.project.end())
+        };
+        self.audio_export = Some(engine::AudioExport {
+            start,
+            length: end - start,
+            track: None,
+            include_master: false,
+        });
+    }
+
+    pub(crate) fn export_audio_file(&mut self, settings: engine::AudioExport) {
+        if self.render_job.is_some() || !settings.valid(&self.project) {
+            return;
+        }
+        let project_name = file_name(&self.project.name);
+        let name = settings.track.map_or(project_name.clone(), |track| {
+            format!(
+                "{project_name} - {}",
+                file_name(&self.project.tracks[track].name)
+            )
+        });
+        let (label, extension) = if self.export_options.flac {
+            ("FLAC audio", "flac")
+        } else {
+            ("WAV audio", "wav")
+        };
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter(label, &[extension])
+            .set_file_name(format!("{name}.{extension}"));
+        if let Some(directory) = self.path.as_deref().and_then(std::path::Path::parent) {
+            dialog = dialog.set_directory(directory);
+        }
+        let options = engine::ExportOptions {
+            preferences: self.render_preferences,
+            processing_rate: self.engine.as_ref().map(|device| device.rate),
+            ..self.export_options
+        };
+        let path = if options.stems {
+            dialog.pick_folder()
+        } else {
+            dialog.save_file()
+        };
+        let Some(path) = path else {
             return;
         };
-        let project = self.project.clone();
+        let mut project = self.project.clone();
+        if let Some(engine) = &self.engine {
+            engine.capture_render_state(&mut project);
+        }
         let (tx, rx) = mpsc::channel();
+        let progress = std::sync::Arc::new(engine::RenderProgress::default());
+        let job = std::sync::Arc::clone(&progress);
         std::thread::spawn(move || {
-            let message = match engine::export(project, &path) {
-                Ok(()) => format!("Exported {}", path.display()),
+            let result = if options.stems {
+                let output = tempfile::Builder::new()
+                    .prefix("Nouregen stems ")
+                    .tempdir_in(&path);
+                output
+                    .map_err(|error| -> project::AnyError { error.into() })
+                    .and_then(|output| {
+                        job.total_outputs
+                            .store(project.tracks.len(), std::sync::atomic::Ordering::Relaxed);
+                        for (index, track) in project.tracks.iter().enumerate() {
+                            let name = format!(
+                                "{:02} - {}.{extension}",
+                                index + 1,
+                                file_name(&track.name)
+                            );
+                            job.frames.store(0, std::sync::atomic::Ordering::Relaxed);
+                            job.cached
+                                .store(false, std::sync::atomic::Ordering::Relaxed);
+                            engine::export_configured(
+                                project.clone(),
+                                &output.path().join(name),
+                                engine::AudioExport {
+                                    track: Some(index),
+                                    ..settings
+                                },
+                                options,
+                                &job,
+                            )?;
+                            job.completed_outputs
+                                .store(index + 1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        if job.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            return Err("Rendering cancelled".into());
+                        }
+                        Ok(output.keep())
+                    })
+            } else {
+                engine::export_configured(project, &path, settings, options, &job).map(|_| path)
+            };
+            let message = match result {
+                Ok(path) => format!("Exported {}", path.display()),
+                Err(_) if job.cancel.load(std::sync::atomic::Ordering::Relaxed) => {
+                    "Export cancelled".into()
+                }
                 Err(error) => format!("Export failed · {error}"),
             };
             let _ = tx.send(message);
         });
-        self.status = "Rendering arrangement…".into();
+        self.audio_export = None;
+        self.status = "Rendering audio…".into();
         self.job = Some(rx);
+        self.render_job = Some((progress, std::time::Instant::now()));
+    }
+
+    fn bounce_span(&self) -> Option<arranger::Span> {
+        self.arrange_selected_span().or_else(|| {
+            if self.device_master || self.reference_focused {
+                return None;
+            }
+            let regions = &self.project.tracks.get(self.track)?.regions;
+            let start = regions.iter().map(|r| r.start).min_by(f64::total_cmp)?;
+            let end = regions
+                .iter()
+                .map(|r| r.start + r.clip.beats)
+                .max_by(f64::total_cmp)?;
+            Some(arranger::Span {
+                anchor: arranger::Point {
+                    track: self.track,
+                    beat: start,
+                },
+                tip: arranger::Point {
+                    track: self.track,
+                    beat: end,
+                },
+            })
+        })
+    }
+
+    pub(crate) fn open_bounce(&mut self, quick: bool) {
+        if self.render_job.is_some() || self.is_recording() || self.view != View::Arrangement {
+            return;
+        }
+        if self.bounce_span().is_none() {
+            self.status = "Select a clip, time range, or track with Arrangement material".into();
+            return;
+        }
+        let options = self.render_preferences.bounce;
+        if quick || !self.render_preferences.bounce_dialog {
+            self.start_bounce(options);
+        } else {
+            self.bounce_dialog = Some(options);
+        }
+    }
+
+    pub(crate) fn start_bounce(&mut self, options: engine::BounceOptions) {
+        let Some(span) = self.bounce_span() else {
+            self.status = "Select a clip, time range, or track with Arrangement material".into();
+            return;
+        };
+        if self.render_job.is_some() || self.is_recording() {
+            return;
+        }
+        let project = self.project.clone();
+        let preferences = self.render_preferences;
+        let progress = Arc::new(engine::RenderProgress::default());
+        let worker = Arc::clone(&progress);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = engine::bounce(project, span, options, preferences, &worker)
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+        });
+        self.render_job = Some((progress, std::time::Instant::now()));
+        self.bounce_job = Some((self.revision, options, rx));
+        self.status = "Bouncing audio…".into();
+    }
+
+    fn poll_bounce(&mut self) {
+        let Some((revision, options, rx)) = &self.bounce_job else {
+            return;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Bounce worker stopped".into()),
+        };
+        let current = *revision == self.revision;
+        let options = *options;
+        let cancelled = self
+            .render_job
+            .as_ref()
+            .is_some_and(|(p, _)| p.cancel.load(std::sync::atomic::Ordering::Relaxed));
+        self.bounce_job = None;
+        self.render_job = None;
+        if cancelled {
+            self.status = "Bounce cancelled".into();
+            return;
+        }
+        if !current {
+            self.status = "Arrangement changed during bounce".into();
+            return;
+        }
+        match result {
+            Ok(result) => self.insert_bounces(result, options),
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn background_render(&mut self, ctx: &Context) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let p = self.render_preferences;
+        let eligible = self.library.persist_workspace
+            && p.background
+            && p.cache
+            && self.render_job.is_none()
+            && self.consolidation.is_none()
+            && (p.background_during_playback || !self.playing())
+            && (p.background_during_recording || !self.is_recording())
+            && !ctx.input(|input| input.pointer.any_down())
+            && (p.background_on_battery || !engine::render_on_battery());
+        if let Some((revision, job, done)) = &self.render_background {
+            if !eligible || *revision != self.revision {
+                job.cancel.store(true, Relaxed);
+            }
+            match done.try_recv() {
+                Ok(true) if !job.cancel.load(Relaxed) => {
+                    self.render_background_done = Some(*revision)
+                }
+                Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.render_idle_since = std::time::Instant::now()
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+            }
+            self.render_background = None;
+        }
+        if !eligible || self.render_background_done == Some(self.revision) {
+            return;
+        }
+        let quiet = Duration::from_secs(4);
+        if let Some(wait) = quiet.checked_sub(self.render_idle_since.elapsed()) {
+            ctx.request_repaint_after(wait);
+            return;
+        }
+        let project = self.project.clone();
+        let progress = Arc::new(engine::RenderProgress::default());
+        let worker = Arc::clone(&progress);
+        let repaint = ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = engine::warm_render_cache(project, p, &worker);
+            let _ = tx.send(result.is_ok());
+            repaint.request_repaint();
+        });
+        self.render_background = Some((self.revision, progress, rx));
+    }
+
+    fn insert_bounces(&mut self, result: Vec<engine::Bounced>, options: engine::BounceOptions) {
+        let chains = self
+            .project
+            .effects
+            .iter()
+            .filter(|effect| !crate::channel_strip::is_utility(effect))
+            .count();
+        let downstream = result
+            .iter()
+            .flat_map(|item| &item.downstream)
+            .filter(|effect| !crate::channel_strip::is_utility(effect))
+            .count();
+        if chains + downstream > 64 {
+            self.status = "Bounce exceeds the project device limit".into();
+            return;
+        }
+        self.edit();
+        self.stop_input_monitor();
+        self.floating_effect = None;
+        self.plugin_windows.clear();
+        self.plugin_gestures.clear();
+        self.arrange
+            .heights
+            .resize(self.project.tracks.len(), arranger::ROW_HEIGHT);
+        self.arrange
+            .parameters
+            .resize(self.project.tracks.len(), Default::default());
+        let mut selection = None;
+        for (offset, mut bounced) in result.into_iter().enumerate() {
+            let source = bounced.source + offset;
+            let index = source + 1;
+            let original = &mut self.project.tracks[source];
+            let region = &bounced.track.regions[0];
+            let complete = original.slots.iter().all(Option::is_none)
+                && original.regions.iter().all(|clip| {
+                    clip.start >= region.start - 1e-9
+                        && clip.start + clip.clip.beats <= bounced.selection_end + 1e-9
+                });
+            let (source_muted_before, source_solo_before) = if options.disable_source && complete {
+                let before = (Some(original.mute), Some(original.solo));
+                bounced.track.mute = original.mute;
+                bounced.track.solo = original.solo;
+                original.mute = true;
+                original.solo = false;
+                before
+            } else {
+                bounced.track.mute = true;
+                (None, None)
+            };
+            self.project.tracks.insert(index, bounced.track);
+            self.project
+                .automation
+                .resize_with(self.project.automation.len().max(index), Default::default);
+            self.project.automation.insert(index, bounced.automation);
+            if self.project.automation.len() > MAX_TRACKS + 1 {
+                self.project.automation.remove(MAX_TRACKS);
+            }
+            if index < self.project.inputs.len() {
+                self.project.inputs.insert(index, Default::default());
+            }
+            self.arrange.heights.insert(index, arranger::ROW_HEIGHT);
+            self.arrange.parameters.insert(index, Default::default());
+            self.armed_input = self
+                .armed_input
+                .map(|track| track + usize::from(track >= index));
+            for effect in &mut self.project.effects {
+                crate::matrix::track_inserted(effect, index);
+                crate::matrix::copy_participation(effect, source, index);
+                if (index..MAX_TRACKS).contains(&effect.target) {
+                    effect.target += 1;
+                }
+            }
+            for effect in &mut bounced.downstream {
+                effect.target = index;
+            }
+            self.project.effects.extend(bounced.downstream);
+            for origin in &mut self.project.bounces {
+                origin.source += usize::from(origin.source >= index);
+                origin.rendered += usize::from(origin.rendered >= index);
+            }
+            self.project.bounces.push(project::BounceOrigin {
+                rendered: index,
+                source,
+                source_muted_before,
+                source_solo_before,
+            });
+            selection.get_or_insert(Selection::Region(index, 0));
+        }
+        self.arrange.range = None;
+        if self.render_preferences.bounce_select
+            && let Some(selection) = selection
+        {
+            self.select(selection);
+        }
+        self.command(Command::Arrangement);
+        self.status = "Bounce complete · Original material retained".into();
+    }
+
+    pub(crate) fn restore_bounce(&mut self) {
+        let Some(origin) = self
+            .project
+            .bounces
+            .iter()
+            .find(|origin| origin.rendered == self.track)
+            .cloned()
+        else {
+            self.status = "Select a bounced track to restore its source".into();
+            return;
+        };
+        self.remove_track(origin.rendered);
+        let source = origin.source - usize::from(origin.source > origin.rendered);
+        if let Some(mute) = origin.source_muted_before {
+            self.project.tracks[source].mute = mute;
+        }
+        if let Some(solo) = origin.source_solo_before {
+            self.project.tracks[source].solo = solo;
+        }
+        self.track = source;
+        self.device_master = false;
+        self.status = "Bounce source restored".into();
     }
 
     pub fn arrange_consolidate(&mut self) {
@@ -943,7 +1436,13 @@ impl Workstation {
     }
 
     pub(crate) fn add_plugin_class(&mut self, path: PathBuf, class: Option<String>, target: usize) {
-        if self.project.effects.len() >= 64
+        if self
+            .project
+            .effects
+            .iter()
+            .filter(|effect| !crate::channel_strip::is_utility(effect))
+            .count()
+            >= 64
             || (target >= self.project.tracks.len() && target != crate::effects::MASTER)
         {
             self.status = "Select a track or the master for this plug-in".into();
@@ -979,7 +1478,18 @@ impl Workstation {
         let Some(&device) = crate::core_library::DEVICES.get(index) else {
             return;
         };
-        if self.project.effects.len() >= 64
+        let target = if crate::matrix::kind(device.id).is_some() {
+            crate::effects::MASTER
+        } else {
+            target
+        };
+        if self
+            .project
+            .effects
+            .iter()
+            .filter(|effect| !crate::channel_strip::is_utility(effect))
+            .count()
+            >= 64
             || (target >= self.project.tracks.len() && target != crate::effects::MASTER)
         {
             self.status = "Select a track with room for another device".into();
@@ -1539,8 +2049,17 @@ impl Workstation {
     pub fn remove_track(&mut self, index: usize) {
         self.finish_recording();
         self.edit();
+        self.project.bounces.retain_mut(|origin| {
+            if origin.source == index || origin.rendered == index {
+                return false;
+            }
+            origin.source -= usize::from(origin.source > index);
+            origin.rendered -= usize::from(origin.rendered > index);
+            true
+        });
         self.project.effects.retain(|effect| effect.target != index);
         for effect in &mut self.project.effects {
+            crate::matrix::track_removed(effect, index);
             if effect.target > index && effect.target < crate::effects::MASTER {
                 effect.target -= 1;
             }
@@ -1910,6 +2429,9 @@ impl Workstation {
     }
 
     pub fn toggle_recording(&mut self) {
+        if let Some(proposal) = &mut self.assistant.proposal {
+            proposal.preview.stop();
+        }
         if self.is_recording() {
             self.finish_recording();
             return;
@@ -2035,6 +2557,114 @@ impl Workstation {
         }
     }
 
+    pub(crate) fn load_reference(&mut self, path: &std::path::Path, start: f64) -> Option<f64> {
+        match project::wav(path, self.project.tempo) {
+            Ok(clip) => self.insert_reference_clip(clip, start),
+            Err(error) => {
+                self.status = format!("Reference import failed · {error}");
+                None
+            }
+        }
+    }
+
+    pub(crate) fn insert_reference_clip(&mut self, clip: Clip, start: f64) -> Option<f64> {
+        let offset_seconds = clip.offset;
+        let duration = clip.beats * clip.source_unit(self.project.tempo);
+        let Source::Audio { frames, rate } = clip.source else {
+            return None;
+        };
+        let offset = (offset_seconds * f64::from(rate)).round() as usize;
+        let through = ((offset_seconds + duration) * f64::from(rate)).round() as usize;
+        let length = through.min(frames.len()).saturating_sub(offset);
+        if length == 0 || frames.iter().flatten().any(|sample| !sample.is_finite()) {
+            self.status = "The reference must contain playable WAV audio".into();
+            return None;
+        }
+        self.place_reference(project::ReferenceAudio {
+            name: clip.name,
+            start,
+            frames,
+            rate,
+            offset,
+            length,
+        })
+    }
+
+    pub(crate) fn place_reference(&mut self, mut clip: project::ReferenceAudio) -> Option<f64> {
+        if self.project.reference.clips.len() >= 256 {
+            self.status = "Reference clip limit reached".into();
+            return None;
+        }
+        clip.start = clip.start.clamp(0.0, MAX_BEAT - project::MIN_BEATS);
+        let end = clip.end(self.project.tempo);
+        self.edit();
+        self.reference_selected = Some(self.project.reference.clips.len());
+        self.project.reference.clips.push(clip);
+        self.reference_visible = true;
+        self.reference_focused = true;
+        Some(end)
+    }
+
+    pub(crate) fn reference_edit(&mut self, ctx: &Context, key: Key) {
+        let selected = self
+            .reference_selected
+            .filter(|&i| i < self.project.reference.clips.len());
+        let beat = self.arrange.cursor.beat;
+        if key == Key::V {
+            if let Some(mut clip) = self.reference_clipboard.clone() {
+                clip.start = beat;
+                self.place_reference(clip);
+            }
+            return;
+        }
+        let Some(index) = selected else {
+            return;
+        };
+        let clip = self.project.reference.clips[index].clone();
+        match key {
+            Key::C | Key::X => {
+                self.reference_clipboard = Some(clip);
+                ctx.copy_text("Nouregen reference clip".into());
+                if key == Key::X {
+                    self.reference_edit(ctx, Key::Delete);
+                }
+            }
+            Key::Delete | Key::Backspace => {
+                self.edit();
+                self.project.reference.clips.remove(index);
+                self.reference_selected = None;
+                if self.project.reference.clips.is_empty() {
+                    self.reference_b = false;
+                }
+            }
+            Key::D => {
+                let mut next = clip;
+                next.start = next.end(self.project.tempo);
+                self.place_reference(next);
+            }
+            Key::E if self.project.reference.clips.len() < 256 => {
+                let split = clip.frame_at_beat(beat, self.project.tempo);
+                if split > 0 && split < clip.length {
+                    let start = clip.start
+                        + split as f64 / f64::from(clip.rate) * self.project.tempo / 60.0;
+                    self.edit();
+                    self.project.reference.clips[index].length = split;
+                    self.project.reference.clips.insert(
+                        index + 1,
+                        project::ReferenceAudio {
+                            start,
+                            offset: clip.offset + split,
+                            length: clip.length - split,
+                            ..clip
+                        },
+                    );
+                    self.reference_selected = Some(index + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn flush_audio(&mut self) {
         let draft = match self.arrange.preview {
             Some(arranger::Preview::Fade(track, index, edit)) if self.playing() => {
@@ -2045,6 +2675,17 @@ impl Workstation {
         let Some(engine) = &mut self.engine else {
             return;
         };
+        let attenuation = self.monitor_trim
+            + if self.monitor_dim {
+                self.monitor_dim_db
+            } else {
+                0.0
+            };
+        engine.meter.set_monitor_output(engine::MonitorOutput {
+            gain: 10.0_f32.powf(attenuation / 20.0),
+            mono: self.monitor_mono,
+            reference: self.reference_b && !self.project.reference.clips.is_empty(),
+        });
         engine.collect();
         if self.sync || self.audio_fade_draft != draft {
             let ok = if let Some((track, index, edit)) = draft {
@@ -2147,7 +2788,27 @@ impl Workstation {
     }
 
     fn shortcuts(&mut self, ctx: &Context) {
-        if self.arrange.silence.is_some() || egui::Popup::is_any_open(ctx) {
+        if self.audio_export.is_some()
+            || self.arrange.silence.is_some()
+            || egui::Popup::is_any_open(ctx)
+        {
+            return;
+        }
+        let file_shortcut = |modifiers, key| {
+            ctx.input_mut(|input| {
+                input.modifiers.matches_exact(modifiers) && input.consume_key(modifiers, key)
+            })
+        };
+        if file_shortcut(Modifiers::COMMAND | Modifiers::SHIFT, Key::R) {
+            self.export();
+            return;
+        }
+        if file_shortcut(Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
+            self.save(true);
+            return;
+        }
+        if file_shortcut(Modifiers::COMMAND, Key::S) {
+            self.save(false);
             return;
         }
         if ctx.input_mut(|input| input.consume_key(Modifiers::COMMAND, Key::Comma)) {
@@ -2155,6 +2816,12 @@ impl Workstation {
                 self.preferences = None;
             } else {
                 self.open_preferences();
+            }
+            return;
+        }
+        if self.preferences.is_some() {
+            if file_shortcut(Modifiers::NONE, Key::Escape) {
+                self.preferences = None;
             }
             return;
         }
@@ -2192,6 +2859,47 @@ impl Workstation {
         let text_editing = ctx
             .memory(|m| m.focused())
             .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+        if self.view == View::Arrangement
+            && self.reference_visible
+            && self.reference_focused
+            && !text_editing
+        {
+            let action = ctx.input_mut(|input| {
+                let mut action = None;
+                input.events.retain(|event| {
+                    let hit = match event {
+                        egui::Event::Copy => Some(Key::C),
+                        egui::Event::Cut => Some(Key::X),
+                        egui::Event::Paste(text) if text == "Nouregen reference clip" => {
+                            Some(Key::V)
+                        }
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } if (modifiers.matches_exact(Modifiers::COMMAND)
+                            && [Key::C, Key::X, Key::V, Key::D, Key::E].contains(key))
+                            || (modifiers.matches_exact(Modifiers::NONE)
+                                && [Key::Delete, Key::Backspace].contains(key)) =>
+                        {
+                            Some(*key)
+                        }
+                        _ => None,
+                    };
+                    if hit.is_some() {
+                        action = hit;
+                    }
+                    hit.is_none()
+                });
+                action
+            });
+            if let Some(action) = action {
+                self.reference_edit(ctx, action);
+                return;
+            }
+        }
         if self.custom_controls_window.is_none()
             && ctx.input_mut(|input| {
                 let mut toggle = false;
@@ -2320,10 +3028,12 @@ impl Workstation {
         if key(Modifiers::COMMAND | Modifiers::ALT, Key::Num4) {
             self.toggle_detail(DetailPane::Devices);
         }
-        if self.view == View::Arrangement && !self.midi.focused {
-            self.arrange_keys(ctx);
-        } else if !self.midi.focused && key(Modifiers::NONE, Key::Delete) {
-            self.delete_clip();
+        if !self.midi.focused && !crate::view::eq_chart_focused(ctx) {
+            if self.view == View::Arrangement {
+                self.arrange_keys(ctx);
+            } else if key(Modifiers::NONE, Key::Delete) {
+                self.delete_clip();
+            }
         }
         if key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || key(Modifiers::COMMAND, Key::Y) {
             self.undo(true);
@@ -2343,22 +3053,13 @@ impl Workstation {
         if key(Modifiers::COMMAND, Key::O) {
             self.open();
         }
-        if key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S) {
-            self.save(true);
-        }
         if self.midi.focused && key(Modifiers::COMMAND | Modifiers::SHIFT, Key::E) {
             self.export_selected_midi();
-        }
-        if key(Modifiers::COMMAND, Key::S) {
-            self.save(false);
         }
         if key(Modifiers::COMMAND | Modifiers::SHIFT, Key::I)
             || self.view == View::Session && key(Modifiers::COMMAND, Key::I)
         {
             self.import();
-        }
-        if key(Modifiers::COMMAND | Modifiers::SHIFT, Key::R) {
-            self.export();
         }
     }
 }
@@ -2377,6 +3078,7 @@ impl eframe::App for Workstation {
             Err(mpsc::TryRecvError::Empty) => false,
         }) {
             self.job = None;
+            self.render_job = None;
         }
         self.library.tick();
         self.service_plugin_windows();
@@ -2397,6 +3099,8 @@ impl eframe::App for Workstation {
             }
         }
         self.poll_consolidation();
+        self.poll_bounce();
+        self.background_render(ctx);
         self.poll_recording();
         if ctx.input(|input| input.viewport().close_requested()) {
             self.finish_recording();
@@ -2445,14 +3149,20 @@ impl eframe::App for Workstation {
                     let effect = &self.project.effects[index];
                     let target = effect.target;
                     let midi = crate::core_library::identify(effect).is_some_and(|d| d.midi);
+                    let matrix = crate::core_library::identify(effect)
+                        .is_some_and(|d| crate::matrix::kind(d.id).is_some());
                     let first = index.min(other);
                     let mut chain = self.project.effects[first..=index.max(other)]
                         .iter()
                         .enumerate()
                         .filter_map(|(offset, effect)| {
                             (effect.target == target
+                                && !crate::channel_strip::is_utility(effect)
                                 && crate::core_library::identify(effect).is_some_and(|d| d.midi)
-                                    == midi)
+                                    == midi
+                                && crate::core_library::identify(effect)
+                                    .is_some_and(|d| crate::matrix::kind(d.id).is_some())
+                                    == matrix)
                                 .then_some(first + offset)
                         })
                         .collect::<Vec<_>>();
@@ -2502,7 +3212,7 @@ pub fn theme(ctx: &Context) {
         && let Ok(data) = std::fs::read(PathBuf::from(windows).join("Fonts").join("segoeui.ttf"))
     {
         let mut font = egui::FontDefinitions::default();
-        let name = "Tandem Sans".to_owned();
+        let name = "Nouregen Sans".to_owned();
         font.font_data
             .insert(name.clone(), Arc::new(egui::FontData::from_owned(data)));
         font.families
@@ -2552,6 +3262,100 @@ mod detail_key_tests {
     use super::*;
 
     #[test]
+    fn bounce_source_survives_saving_and_restores_the_editable_track() {
+        let mut project = Project::demo();
+        let source_track = 0;
+        let original = project.tracks[source_track].name.clone();
+        project.tracks[source_track].regions.truncate(1);
+        project.tracks[source_track].slots.fill(None);
+        project.tracks[source_track].solo = true;
+        let span = arranger::Span {
+            anchor: arranger::Point {
+                track: source_track,
+                beat: 0.0,
+            },
+            tip: arranger::Point {
+                track: source_track,
+                beat: project.tracks[source_track].regions[0].clip.beats,
+            },
+        };
+        let options = engine::BounceOptions {
+            tail: engine::BounceTail::None,
+            ..Default::default()
+        };
+        let rendered = engine::bounce(
+            project.clone(),
+            span,
+            options,
+            engine::RenderPreferences::default(),
+            &engine::RenderProgress::default(),
+        )
+        .unwrap();
+        let mut app = Workstation::with_project(project, None, String::new());
+        app.insert_bounces(rendered, options);
+        assert!(app.project.tracks[0].mute);
+        assert!(!app.project.tracks[1].mute);
+        assert!(!app.project.tracks[0].solo);
+        assert!(app.project.tracks[1].solo);
+        assert_eq!(app.project.bounces.len(), 1);
+        assert!(app.project.validate());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("Bounce.nouregen");
+        project::save(&app.project, &path).unwrap();
+        let mut reopened =
+            Workstation::with_project(project::open(&path).unwrap(), None, String::new());
+        reopened.track = 1;
+        reopened.restore_bounce();
+        assert_eq!(reopened.project.tracks[0].name, original);
+        assert!(!reopened.project.tracks[0].mute);
+        assert!(reopened.project.tracks[0].solo);
+        assert!(reopened.project.tracks[0].instrument.is_some());
+        assert!(reopened.project.bounces.is_empty());
+        reopened.undo(false);
+        assert_eq!(reopened.project.bounces.len(), 1);
+    }
+
+    #[test]
+    fn reference_clip_edits_keep_source_frames_through_save_and_undo() {
+        let ctx = Context::default();
+        let mut project = Project::demo();
+        project.tempo = 120.0;
+        let mut app = Workstation::with_project(project, None, String::new());
+        app.place_reference(project::ReferenceAudio {
+            name: "Reference".into(),
+            start: 0.0,
+            frames: Arc::new(vec![[0.75, -0.25]; 16]),
+            rate: 4,
+            offset: 3,
+            length: 10,
+        });
+        app.arrange.cursor.beat = 1.0;
+        app.reference_edit(&ctx, Key::E);
+        let clips = &app.project.reference.clips;
+        assert_eq!((clips[0].offset, clips[0].length), (3, 2));
+        assert_eq!(
+            (clips[1].start, clips[1].offset, clips[1].length),
+            (1.0, 5, 8)
+        );
+        app.reference_edit(&ctx, Key::D);
+        app.reference_edit(&ctx, Key::Delete);
+        assert_eq!(app.project.reference.clips.len(), 2);
+        app.undo(false);
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Reference edits.nouregen");
+        project::save(&app.project, &path).unwrap();
+        let reopened = project::open(&path).unwrap();
+        let clips = &reopened.reference.clips;
+        assert_eq!(clips.len(), 3);
+        assert_eq!(
+            (clips[2].start, clips[2].offset, clips[2].length),
+            (5.0, 5, 8)
+        );
+        assert!(Arc::ptr_eq(&clips[0].frames, &clips[2].frames));
+    }
+
+    #[test]
     fn opening_a_boot_draft_leaves_the_previous_arrangement_recoverable() {
         let previous = Project::demo();
         let mut app = Workstation::with_project(previous.clone(), None, String::new());
@@ -2566,6 +3370,7 @@ mod detail_key_tests {
                 reply: "Draft ready.".into(),
                 project: draft,
                 changes: vec!["Built arrangement".into()],
+                choices: None,
             }),
         );
         assert_eq!(
@@ -2595,6 +3400,7 @@ mod detail_key_tests {
             reply: "Proposed tempo".into(),
             project: target.clone(),
             changes: vec!["Set tempo".into()],
+            choices: None,
         };
         app.assistant
             .push_reply("Baseline".into(), Vec::new(), false);
@@ -2694,6 +3500,112 @@ mod detail_key_tests {
         assert_eq!(app.commands.len(), 2);
         assert!(matches!(app.commands[0], Command::Seek(2.0)));
         assert!(matches!(app.commands[1], Command::Play));
+    }
+
+    #[test]
+    fn export_shortcut_prefills_the_arrangement_selection() {
+        let ctx = Context::default();
+        let mut app = Workstation::with_project(Project::demo(), None, String::new());
+        app.view = View::Arrangement;
+        app.arrange.range = Some(crate::arranger::Span {
+            anchor: crate::arranger::Point {
+                track: 1,
+                beat: 10.5,
+            },
+            tip: crate::arranger::Point {
+                track: 0,
+                beat: 3.0,
+            },
+        });
+        let modifiers = Modifiers::CTRL | Modifiers::COMMAND | Modifiers::SHIFT;
+        let _ = ctx.run(
+            egui::RawInput {
+                modifiers,
+                events: vec![egui::Event::Key {
+                    key: Key::R,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.shortcuts(ctx),
+        );
+        let export = app.audio_export.unwrap();
+        assert_eq!(
+            (export.start, export.length, export.track),
+            (3.0, 7.5, None)
+        );
+    }
+
+    #[test]
+    fn focused_loop_keys_update_only_the_loop_and_export_its_exact_range() {
+        let ctx = Context::default();
+        let mut app = Workstation::with_project(Project::demo(), None, String::new());
+        app.project.loop_start = 8.0;
+        app.project.loop_end = 12.0;
+        app.project.loop_on = false;
+        app.arrange.grid = arranger::Grid::Fixed(0.25);
+        let original_clip_start = app.project.tracks[0].regions[0].start;
+        let command = Modifiers::CTRL | Modifiers::COMMAND;
+        let press = |app: &mut Workstation, key, modifiers| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    modifiers,
+                    events: vec![egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| app.shortcuts(ctx),
+            );
+        };
+        press(&mut app, Key::L, command | Modifiers::SHIFT);
+        let span = app.arrange_selected_span().unwrap();
+        assert_eq!(span.bounds(), (8.0, 12.0));
+        assert_eq!(span.tracks(), 0..=app.project.tracks.len() - 1);
+        press(&mut app, Key::ArrowRight, Modifiers::NONE);
+        press(&mut app, Key::ArrowDown, Modifiers::NONE);
+        assert_eq!(
+            (app.project.loop_start, app.project.loop_end),
+            (12.25, 16.25)
+        );
+        press(&mut app, Key::ArrowUp, command);
+        press(&mut app, Key::ArrowRight, command);
+        assert_eq!(
+            (app.project.loop_start, app.project.loop_end),
+            (12.25, 14.5)
+        );
+        assert!(!app.project.loop_on);
+        assert_eq!(app.project.tracks[0].regions[0].start, original_clip_start);
+        press(&mut app, Key::R, command | Modifiers::SHIFT);
+        let range = app.audio_export.unwrap();
+        assert_eq!((range.start, range.length), (12.25, 2.25));
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("loop.wav");
+        engine::export_configured(
+            app.project.clone(),
+            &path,
+            range,
+            engine::ExportOptions {
+                mode: engine::RenderMode::Full,
+                ..Default::default()
+            },
+            &engine::RenderProgress::default(),
+        )
+        .unwrap();
+        let wav = hound::WavReader::open(&path).unwrap();
+        let frames_per_beat = f64::from(wav.spec().sample_rate) * 60.0 / app.project.tempo;
+        assert_eq!(
+            wav.duration(),
+            ((14.5 * frames_per_beat).round() - (12.25 * frames_per_beat).round()) as u32
+        );
     }
 
     #[test]

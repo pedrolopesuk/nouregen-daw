@@ -130,10 +130,10 @@ impl Workstation {
             },
         );
         let toggle = ui
-            .add(egui::Button::new(label).small().selected(current.is_some()))
-            .on_hover_text(
-                current.map_or("Set the project key and scale".into(), |key| key.label()),
-            );
+            .add(centered_button(
+                egui::Button::new(label).small().selected(current.is_some()),
+            ))
+            .info_tip(current.map_or("Set the project key and scale".into(), |key| key.label()));
         let mut updated = current;
         egui::Popup::menu(&toggle)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -178,7 +178,10 @@ impl Workstation {
                 });
                 ui.separator();
                 if ui
-                    .add_enabled(current.is_some(), egui::Button::new("Clear key"))
+                    .add_enabled(
+                        current.is_some(),
+                        centered_button(egui::Button::new("Clear key")),
+                    )
                     .clicked()
                 {
                     updated = None;
@@ -286,7 +289,7 @@ impl Workstation {
                         enabled,
                         egui::Button::selectable(self.assistant.mode == mode, label),
                     )
-                    .on_hover_text(hint)
+                    .info_tip(hint)
                     .clicked()
                 {
                     self.assistant.switch_mode(mode);
@@ -297,11 +300,9 @@ impl Workstation {
                     if ui
                         .add_enabled(
                             self.assistant.can_build_boot() && !self.is_recording(),
-                            egui::Button::new("Build draft").selected(true),
+                            centered_button(egui::Button::new("Build draft").selected(true)),
                         )
-                        .on_disabled_hover_text(
-                            "Discuss your idea and respond to Boot before building",
-                        )
+                        .disabled_info_tip("Discuss your idea and respond to Boot before building")
                         .clicked()
                     {
                         crate::assistant::Chat::build_boot(self, ui.ctx());
@@ -311,7 +312,28 @@ impl Workstation {
         });
         let mode = self.assistant.mode;
         if mode == Mode::Boot {
-            caption(ui, "New song · Creative brief");
+            ui.add_enabled_ui(
+                !self.assistant.busy() && self.assistant.proposal.is_none(),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        caption(ui, "Master target");
+                        let target = &mut self.assistant.master_target;
+                        egui::ComboBox::from_id_salt("boot_master_target")
+                            .selected_text(target.label())
+                            .show_ui(ui, |ui| {
+                                for option in crate::assistant::MasterTarget::ALL {
+                                    ui.selectable_value(target, option, option.label());
+                                }
+                            });
+                    });
+                },
+            );
+            if let Some(engine) = &self.engine {
+                engine
+                    .meter
+                    .master_meter
+                    .set_target(self.assistant.master_target.lufs() as f32);
+            }
         }
 
         if mode == Mode::Assist {
@@ -397,7 +419,7 @@ impl Workstation {
                         "Check stereo balance, mono compatibility and song structure",
                     ] };
                     for &prompt in prompts {
-                        if ui.add(egui::Button::new(prompt).wrap()).clicked() {
+                        if ui.add(centered_button(egui::Button::new(prompt).wrap())).clicked() {
                             self.assistant.draft = prompt.into();
                             ui.memory_mut(|memory| memory.request_focus(prompt_id));
                         }
@@ -439,17 +461,17 @@ impl Workstation {
                                 }
                                 let actions = icons::button(ui, Icon::More, false, true, "Message actions");
                                 egui::Popup::menu(&actions).show(|ui| {
-                                    if ui.button("Copy message").clicked() {
+                                    if text_button(ui, "Copy message").clicked() {
                                         ui.ctx().copy_text(message.text.clone());
                                         ui.close();
                                     }
-                                    if message.user && ui.add_enabled(can_restore, egui::Button::new("Reuse prompt")).clicked() {
+                                    if message.user && ui.add_enabled(can_restore, centered_button(egui::Button::new("Reuse prompt"))).clicked() {
                                         reuse = Some(index);
                                         ui.close();
                                     }
                                     if message.checkpoint.is_some() {
                                         let label = if message.user { "Restore before request" } else { "Restore after edits" };
-                                        if ui.add_enabled(can_restore, egui::Button::new(label)).clicked() {
+                                        if ui.add_enabled(can_restore, centered_button(egui::Button::new(label))).clicked() {
                                             self.assistant.restore_confirmation = Some(index);
                                             ui.close();
                                         }
@@ -478,10 +500,10 @@ impl Workstation {
                                         }
                                         ui.horizontal_wrapped(|ui| {
                                             let label = if mode == Mode::Boot { "Open draft" } else { "Accept edits" };
-                                            if ui.add_enabled(!recording, egui::Button::new(label).selected(true)).clicked() {
+                                            if ui.add_enabled(!recording, centered_button(egui::Button::new(label).selected(true))).clicked() {
                                                 review = Some(true);
                                             }
-                                            if ui.button("Discard").clicked() {
+                                            if text_button(ui, "Discard").clicked() {
                                                 review = Some(false);
                                             }
                                         });
@@ -490,10 +512,10 @@ impl Workstation {
                                 if self.assistant.restore_confirmation == Some(index) {
                                     ui.label("Restore this project state? Ctrl+Z returns to your current edits.");
                                     ui.horizontal_wrapped(|ui| {
-                                        if ui.add_enabled(can_restore, egui::Button::new("Confirm restore")).clicked() {
+                                        if ui.add_enabled(can_restore, centered_button(egui::Button::new("Confirm restore"))).clicked() {
                                             restore = Some(index);
                                         }
-                                        if ui.button("Cancel").clicked() {
+                                        if text_button(ui, "Cancel").clicked() {
                                             self.assistant.restore_confirmation = None;
                                         }
                                     });
@@ -519,6 +541,21 @@ impl Workstation {
                             }
                         });
                 }
+                if self.assistant.proposal.is_some() {
+                    self.assistant_mix_preview(ui);
+                }
+                if let Some((question_mode, choices)) = &self.assistant.question
+                    && *question_mode == mode && !self.assistant.busy() && !choices.is_empty()
+                {
+                    ui.horizontal_wrapped(|ui| {
+                        for choice in choices {
+                            if text_button(ui, choice).clicked() {
+                                self.assistant.draft.clone_from(choice);
+                                ui.memory_mut(|memory| memory.request_focus(prompt_id));
+                            }
+                        }
+                    });
+                }
                 if follow {
                     ui.scroll_to_cursor(Some(Align::Max));
                 }
@@ -538,6 +575,99 @@ impl Workstation {
         }
         ui.add_space(4.0);
         self.assistant_composer(ui, prompt_id, COMPOSER_HEIGHT);
+    }
+
+    fn assistant_mix_preview(&mut self, ui: &mut Ui) {
+        use crate::assistant::preview::Side;
+        let recording = self.is_recording();
+        let mut prepare = false;
+        let mut listen = None;
+        let Some(proposal) = &mut self.assistant.proposal else {
+            return;
+        };
+        if proposal.revision != self.revision || proposal.project.end() <= 0.0 {
+            return;
+        }
+        frame(control_skin::palette(ui.ctx()).canvas, 8, 7).corner_radius(CONTENT_RADIUS).show(ui, |ui| {
+            caption(ui, "Mix preview");
+            let preview = &mut proposal.preview;
+            if preview.busy() {
+                ui.horizontal(|ui| { ui.spinner(); caption(ui, "Rendering excerpt…"); });
+            } else if preview.comparison.is_none() {
+                prepare = text_button(ui, "Render A/B excerpt").info_tip("Uses the Arrangement selection or edit cursor. Up to 12 seconds.").clicked();
+            }
+            if let Some(comparison) = &preview.comparison {
+                let (start, end) = comparison.range;
+                caption(ui, format!("Beats {:.2}–{:.2}", start + 1.0, end + 1.0));
+                for (side, name, reading, ink) in [(Side::Before, "Before", comparison.before.as_ref(), MUTED), (Side::After, "Proposed", Some(&comparison.after), MINT)] {
+                    let Some(reading) = reading else { continue; };
+                    let show = |value: Option<f64>| value.map_or_else(|| "—".into(), |value| format!("{value:.1}"));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(!recording, centered_button(egui::Button::new(format!("Play {name}")).selected(preview.playing == Some(side)))).clicked() {
+                            listen = Some(side);
+                        }
+                        caption(ui, format!("{} LUFS · {} dBTP", show(reading.lufs), show(reading.dbtp)));
+                    });
+                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+                    ui.painter().rect_filled(rect, 3, control_skin::palette(ui.ctx()).recess());
+                    audio_waveform(ui.painter(), rect.shrink(2.0), &reading.clip, 120.0, ink, 1.0);
+                    caption(ui, format!("Correlation {} · {} full-scale samples", show(reading.correlation), reading.full_scale_samples));
+                }
+                let has_before = comparison.before.is_some();
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_enabled_ui(has_before, |ui| {
+                        ui.checkbox(&mut preview.match_level, "Level-match playback").info_tip("Attenuate the louder excerpt for comparison. Measurements show the original levels.");
+                    });
+                    if ui.add_enabled(preview.playing.is_some(), centered_button(egui::Button::new("Stop"))).clicked() { preview.stop(); }
+                    prepare = text_button(ui, "Refresh excerpt").clicked();
+                });
+            }
+            if let Some(error) = &preview.error { ui.colored_label(CORAL, error); }
+        });
+        if prepare {
+            let proposal = self.assistant.proposal.as_ref().unwrap();
+            let after = proposal.project.clone();
+            let before = (self.assistant.mode != crate::assistant::Mode::Boot
+                && self.project.end() > 0.0)
+                .then(|| self.project.clone());
+            let (start, selected_end) = if self.assistant.mode == crate::assistant::Mode::Boot {
+                (0.0, after.end())
+            } else {
+                self.arrange_selected_span()
+                    .map_or((self.arrange.cursor.beat, after.end()), |span| {
+                        span.bounds()
+                    })
+            };
+            let start = if start < after.end() { start } else { 0.0 };
+            let end = ((start
+                + after
+                    .tempo
+                    .min(before.as_ref().map_or(after.tempo, |project| project.tempo))
+                    / 5.0)
+                .min(after.end()))
+            .min(if selected_end > start {
+                selected_end
+            } else {
+                after.end()
+            });
+            let ctx = ui.ctx();
+            self.assistant.proposal.as_mut().unwrap().preview.start(
+                ctx,
+                before,
+                after,
+                (start, end),
+            );
+        }
+        if let Some(side) = listen {
+            self.command(Command::Stop);
+            self.library.stop_preview();
+            self.assistant
+                .proposal
+                .as_mut()
+                .unwrap()
+                .preview
+                .play(side, &self.audio_output);
+        }
     }
 
     fn assistant_settings(&mut self, ui: &mut Ui) {
@@ -572,7 +702,8 @@ impl Workstation {
                         if pending {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                if connection.signing_in() && ui.button("Cancel sign-in").clicked()
+                                if connection.signing_in()
+                                    && text_button(ui, "Cancel sign-in").clicked()
                                 {
                                     connection.cancel();
                                 }
@@ -586,14 +717,19 @@ impl Workstation {
                                 } else {
                                     "Enable ChatGPT plan"
                                 };
-                                if ui.add_enabled(!busy, egui::Button::new(label)).clicked()
+                                if ui
+                                    .add_enabled(!busy, centered_button(egui::Button::new(label)))
+                                    .clicked()
                                     && let Err(error) = connection.connect(ui.ctx())
                                 {
                                     connection.status = error;
                                 }
                                 if !connection.label.is_empty()
                                     && ui
-                                        .add_enabled(!busy, egui::Button::new("Disconnect"))
+                                        .add_enabled(
+                                            !busy,
+                                            centered_button(egui::Button::new("Disconnect")),
+                                        )
                                         .clicked()
                                     && let Err(error) = connection.disconnect(ui.ctx())
                                 {
@@ -620,10 +756,10 @@ impl Workstation {
                                 .desired_width(f32::INFINITY),
                         );
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button("Save on this computer").clicked() {
+                            if text_button(ui, "Save on this computer").clicked() {
                                 self.assistant.remember_key();
                             }
-                            if ui.button("Clear saved key").clicked() {
+                            if text_button(ui, "Clear saved key").clicked() {
                                 self.assistant.session_key.clear();
                                 self.assistant.remember_key();
                             }
@@ -707,7 +843,7 @@ impl Workstation {
                             "Ask about your project or describe an edit…"
                         }),
                 )
-                .on_hover_text("Enter to send ? Shift+Enter for a new line")
+                .info_tip("Enter to send ? Shift+Enter for a new line")
             })
             .inner;
         if editor.has_focus() {
@@ -779,7 +915,7 @@ impl Workstation {
         action_button.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, can_send || busy, action_label)
         });
-        let triggered = action_button.on_hover_text(action_label).clicked();
+        let triggered = action_button.info_tip(action_label).clicked();
         let footer_text =
             Rect::from_min_max(footer.min, pos2(action.left() - 9.0, footer.bottom()));
         if !self.assistant.configured() && !busy && self.assistant.note.is_empty() {

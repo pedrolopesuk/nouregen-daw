@@ -138,6 +138,7 @@ struct TrackLevels {
     post_fader_peak_dbfs: [Option<f64>; 2],
     post_fader_rms_dbfs: [Option<f64>; 2],
     stereo: StereoReadings,
+    post_fader_samples_above_full_scale: u64,
 }
 
 #[derive(Serialize)]
@@ -154,6 +155,8 @@ struct DynamicsReduction {
     name: String,
     maximum_gain_reduction_db: f64,
     peak_reduction_block_start_beat: Option<f64>,
+    input_peak_dbfs: Option<f64>,
+    output_peak_dbfs: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -178,9 +181,53 @@ pub(crate) struct MixMeasurements {
     loudest_three_seconds: Option<LoudestWindow>,
     tracks: Vec<TrackLevels>,
     stock_dynamics: Vec<DynamicsReduction>,
+    sampled_stereo_spectrum: super::spectrum::Bands,
 }
 
 impl MixMeasurements {
+    pub(crate) fn master_quality_report(&self) -> String {
+        let decimal = |value: Option<f64>, unit: &str| {
+            value.map_or_else(|| "—".into(), |value| format!("{value:.2}{unit}"))
+        };
+        let full = &self.stereo_full_band;
+        let low = &self.stereo_low_band;
+        let worst = self
+            .worst_active_stereo_second
+            .as_ref()
+            .and_then(|window| {
+                Some(format!(
+                    "{:+.2} at {:.0} s",
+                    window.stereo.correlation?, window.start_seconds
+                ))
+            })
+            .unwrap_or_else(|| "—".into());
+        let fold = |band: &StereoReadings| {
+            if band.mono_null {
+                "null".into()
+            } else {
+                decimal(band.mono_fold_down_change_db, " dB")
+            }
+        };
+        format!(
+            "- Loudness range: {} · loudest 3 s: {}\n- Crest factor L/R: {} / {} · balance R−L: {}\n- Stereo correlation full/low: {} / {} · worst active second: {worst}\n- Mono fold-down full/low: {} / {} · low band: ≈{} Hz",
+            decimal(self.loudness_range_lu, " LU"),
+            decimal(
+                self.loudest_three_seconds
+                    .as_ref()
+                    .map(|window| window.short_term_lufs),
+                " LUFS"
+            ),
+            decimal(self.crest_factor_db[0], " dB"),
+            decimal(self.crest_factor_db[1], " dB"),
+            decimal(full.balance_right_minus_left_db, " dB"),
+            decimal(full.correlation, ""),
+            decimal(low.correlation, ""),
+            fold(full),
+            fold(low),
+            self.stereo_low_pass_hz,
+        )
+    }
+
     pub(crate) fn mastering_levels(&self) -> Option<MasteringLevels> {
         Some(MasteringLevels {
             lufs: self.integrated_lufs?,
@@ -226,9 +273,11 @@ pub(crate) fn measure_mix(
     cancel: &AtomicBool,
 ) -> Result<MixMeasurements, AnyError> {
     let mut meter = EbuR128::new(2, EXPORT_RATE, Mode::I | Mode::LRA | Mode::TRUE_PEAK)?;
+    let mut spectrum = super::spectrum::Spectrum::new(EXPORT_RATE);
     let mut master = Levels::default();
     let mut tracks: Vec<_> = project.tracks.iter().map(|_| Levels::default()).collect();
     let mut track_cross = vec![0.0; tracks.len()];
+    let mut track_overloads = vec![0_u64; tracks.len()];
     let mut clipped_output_samples = [0_u64; 2];
     let mut sample_count = 0;
     let mut stereo = StereoAnalysis::default();
@@ -253,7 +302,7 @@ pub(crate) fn measure_mix(
         .filter(|(_, effect)| {
             effect.enabled
                 && crate::core_library::identify(effect)
-                    .is_some_and(|device| matches!(device.id, "compressor" | "peak-limiter"))
+                    .is_some_and(crate::core_library::Device::reports_reduction)
         })
         .map(|(device, effect)| DynamicsReduction {
             device,
@@ -261,6 +310,8 @@ pub(crate) fn measure_mix(
             name: effect.name.clone(),
             maximum_gain_reduction_db: 0.0,
             peak_reduction_block_start_beat: None,
+            input_peak_dbfs: None,
+            output_peak_dbfs: None,
         })
         .collect();
     render_offline(project.clone(), |frames, levels, meters| {
@@ -278,13 +329,21 @@ pub(crate) fn measure_mix(
             let channel = TRACK_STEREO + index * 2;
             track.add(&levels.peaks[channel..], &levels.power[channel..]);
             track_cross[index] += levels.track_cross_power[index];
+            track_overloads[index] += u64::from(levels.track_overloads[index]);
         }
         for (total, count) in clipped_output_samples.iter_mut().zip(levels.clipped) {
             *total += u64::from(count);
         }
         for dynamics in &mut stock_dynamics {
             if let Some(meter) = &meters[dynamics.device] {
-                let minimum_gain = meter.levels()[1];
+                let [input, minimum_gain, output] = meter.levels();
+                let retain_peak = |current: &mut Option<f64>, peak| {
+                    if let Some(db) = dbfs(f64::from(peak)) {
+                        *current = Some(current.map_or(db, |old| old.max(db)));
+                    }
+                };
+                retain_peak(&mut dynamics.input_peak_dbfs, input);
+                retain_peak(&mut dynamics.output_peak_dbfs, output);
                 if let Some(reduction) = dbfs(f64::from(minimum_gain)).map(|db| -db)
                     && reduction > dynamics.maximum_gain_reduction_db
                 {
@@ -334,6 +393,7 @@ pub(crate) fn measure_mix(
             }
         }
         meter.add_frames_f32(frames.as_flattened())?;
+        spectrum.push(frames);
         sample_count += frames.len();
         if sample_count >= next_window {
             next_window += rate;
@@ -391,6 +451,7 @@ pub(crate) fn measure_mix(
         worst_active_stereo_second: worst,
         loudest_three_seconds,
         stock_dynamics,
+        sampled_stereo_spectrum: spectrum.readings(),
         tracks: tracks
             .into_iter()
             .zip(&project.tracks)
@@ -402,6 +463,7 @@ pub(crate) fn measure_mix(
                 solo: channel.solo,
                 post_fader_peak_dbfs: levels.peak_dbfs(),
                 post_fader_rms_dbfs: levels.rms_dbfs(sample_count),
+                post_fader_samples_above_full_scale: track_overloads[track],
                 stereo: StereoPower {
                     left: levels.power[0],
                     right: levels.power[1],

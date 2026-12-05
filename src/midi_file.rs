@@ -108,7 +108,7 @@ fn parse(bytes: &[u8], fallback: &str) -> Result<Vec<(Clip, Instrument)>, String
             continue;
         }
         if clips.len() == MAX_TRACKS {
-            return Err("MIDI file has more tracks than Tandem can load".into());
+            return Err("MIDI file has more tracks than Nouregen can load".into());
         }
         notes.sort_by(|a, b| a.beat.total_cmp(&b.beat).then(a.pitch.cmp(&b.pitch)));
         let end = notes

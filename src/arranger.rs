@@ -197,10 +197,12 @@ pub enum Ripple {
 
 pub const ROW_HEIGHT: f32 = 98.0;
 pub const FOLDED_ROW_HEIGHT: f32 = 31.0;
+pub const MASTER_CONTROLS_MIN_HEIGHT: f32 = 58.0;
 
 pub struct Arranger {
     pub cursor: Point,
     pub range: Option<Span>,
+    pub loop_focused: bool,
     pub grid: Grid,
     pub triplets: bool,
     pub automation: bool,
@@ -236,6 +238,7 @@ impl Default for Arranger {
                 beat: 0.0,
             },
             range: None,
+            loop_focused: false,
             grid: Grid::Adaptive,
             triplets: false,
             automation: false,
@@ -274,7 +277,7 @@ pub fn resize(region: &Region, start: f64, end: f64, tempo: f64) -> Region {
     let unit = clip.unit(tempo);
     let old_end = region.start + clip.beats;
     // Keep the source position under the left edge and keep fades anchored to their surviving edge.
-    clip.offset = (clip.offset + (start - region.start) * unit).max(0.0);
+    clip.offset = (clip.offset + (start - region.start) * clip.source_unit(tempo)).max(0.0);
     clip.beats = end - start;
     clip.fade_in_elapsed = (clip.fade_in_elapsed + (start - region.start) * unit).max(0.0);
     clip.fade_out_elapsed = (clip.fade_out_elapsed + (old_end - end) * unit).max(0.0);
@@ -312,7 +315,6 @@ pub(crate) fn consolidate(project: &Project, span: Span) -> Consolidation {
     const RATE: u32 = 48_000;
     let (start, end) = span.bounds();
     let length = end - start;
-    let frames = (length * 60.0 / project.tempo * f64::from(RATE)).ceil() as usize;
     let tracks: Vec<_> = span
         .tracks()
         .filter_map(|i| {
@@ -320,29 +322,34 @@ pub(crate) fn consolidate(project: &Project, span: Span) -> Consolidation {
             let mut clips: Vec<_> = track
                 .regions
                 .iter()
-                .filter(|r| r.clip.enabled && overlap(r, start, end))
+                .filter(|r| overlap(r, start, end))
                 .collect();
             clips.sort_by(|a, b| a.start.total_cmp(&b.start));
-            (!clips.is_empty()).then_some((i, track, clips))
+            clips
+                .iter()
+                .any(|r| r.clip.enabled)
+                .then_some((i, track, clips))
         })
         .collect();
     if tracks.is_empty() {
         return Err("Select clips or time with material to consolidate");
     }
-    if frames.saturating_mul(
-        tracks
-            .iter()
-            .filter(|(_, t, _)| t.instrument.is_none())
-            .count(),
-    ) > 16_000_000
-    {
+    let audio_frames = tracks
+        .iter()
+        .filter(|(_, track, _)| track.instrument.is_none())
+        .map(|(_, _, clips)| {
+            let rate = crate::engine::consolidation_rate(clips).unwrap_or(RATE);
+            (length * (f64::from(rate) * 60.0 / project.tempo)).ceil() as usize
+        })
+        .fold(0usize, usize::saturating_add);
+    if audio_frames > 16_000_000 {
         return Err("Consolidation exceeds the audio render size limit");
     }
     let mut result = Vec::with_capacity(tracks.len());
     for (i, track, clips) in tracks {
         let source = if track.instrument.is_some() {
             let mut notes = Vec::new();
-            for r in clips {
+            for r in clips.into_iter().filter(|region| region.clip.enabled) {
                 let clip_start = r.start.max(start);
                 let clip_end = (r.start + r.clip.beats).min(end);
                 if let Source::Midi(source) = &r.clip.source {
@@ -365,27 +372,7 @@ pub(crate) fn consolidate(project: &Project, span: Span) -> Consolidation {
             notes.sort_by(|a, b| a.beat.total_cmp(&b.beat));
             Source::Midi(notes)
         } else {
-            let beats_per_frame = project.tempo / (60.0 * f64::from(RATE));
-            let mut next = 0;
-            let mut samples = Vec::with_capacity(frames);
-            for n in 0..frames {
-                let beat = start + n as f64 * beats_per_frame;
-                while next < clips.len() && clips[next].start <= beat {
-                    next += 1;
-                }
-                let audio = clips[..next]
-                    .iter()
-                    .rev()
-                    .find(|r| beat - r.start < r.clip.beats)
-                    .map_or([0.0; 2], |r| {
-                        crate::engine::render_clip(&r.clip, None, beat - r.start, project.tempo)
-                    });
-                samples.push(audio);
-            }
-            Source::Audio {
-                frames: std::sync::Arc::new(samples),
-                rate: RATE,
-            }
+            crate::engine::consolidate_audio(&clips, start, length, project.tempo, RATE)?
         };
         let clip = Clip::new(format!("{} Consolidated", track.name), length, source);
         result.push((i, Region { start, clip }));
@@ -394,6 +381,15 @@ pub(crate) fn consolidate(project: &Project, span: Span) -> Consolidation {
 }
 
 impl Workstation {
+    pub(crate) fn arrange_set_master_height(&mut self, height: f32) {
+        self.arrange.master_height = height;
+        if height < MASTER_CONTROLS_MIN_HEIGHT {
+            self.reference_visible = false;
+            self.reference_focused = false;
+            self.reference_selected = None;
+        }
+    }
+
     pub fn arrange_step(&self) -> f64 {
         self.arrange.grid.step(self.zoom)
             * if self.arrange.triplets {
@@ -428,6 +424,7 @@ impl Workstation {
     }
 
     pub fn arrange_select(&mut self, point: Point, extend: bool) {
+        self.arrange.loop_focused = false;
         self.device_master = false;
         if extend {
             let from = self.arrange.range.map_or_else(
@@ -476,7 +473,7 @@ impl Workstation {
     pub fn arrange_system_copy(&mut self, ctx: &Context, cut: bool) {
         if self.arrange_selected_span().is_some() {
             self.arrange_collect(cut);
-            ctx.copy_text("Tandem Arrangement selection".into());
+            ctx.copy_text("Nouregen Arrangement selection".into());
         }
     }
 
@@ -879,29 +876,31 @@ impl Workstation {
             .iter()
             .map(|loc| loc.beat)
             .fold(self.project.end().max(pivot), f64::max);
-        let latest = self
+        let lanes = self
             .project
             .automation
             .iter()
             .flat_map(|track| [&track.gain, &track.pan])
+            .chain(
+                self.project
+                    .effects
+                    .iter()
+                    .flat_map(|effect| effect.automation.iter().map(|lane| &lane.points)),
+            );
+        let latest = lanes
+            .clone()
             .filter_map(|lane| lane.last().map(|p| p.beat))
             .fold(latest, f64::max);
-        let too_many = !deleting
-            && self
-                .project
-                .automation
-                .iter()
-                .flat_map(|track| [&track.gain, &track.pan])
-                .any(|lane| {
-                    let copies = if matches!(mode, Ripple::Duplicate) {
-                        lane.iter()
-                            .filter(|p| p.beat >= start && p.beat < end)
-                            .count()
-                    } else {
-                        0
-                    };
-                    lane.len() + copies + 2 > 4096
-                });
+        let too_many = lanes.into_iter().any(|lane| {
+            let copies = if matches!(mode, Ripple::Duplicate) {
+                lane.iter()
+                    .filter(|p| p.beat >= start && p.beat < end)
+                    .count()
+            } else {
+                0
+            };
+            lane.len() + copies + 2 > 4096
+        }) && !deleting;
         if too_many {
             self.status = "Time edit would exceed the automation point limit".into();
             return;
@@ -965,59 +964,66 @@ impl Workstation {
                     .collect();
             }
         }
-        for track in &mut self.project.automation {
-            for parameter in [Parameter::Gain, Parameter::Pan] {
-                let lane = track.lane_mut(parameter);
-                if lane.is_empty() {
-                    continue;
-                }
-                let first = envelope(lane, start).unwrap();
-                let last = envelope(lane, end).unwrap();
-                if deleting {
-                    lane.retain(|p| p.beat < start || p.beat >= end);
-                    for point in lane.iter_mut().filter(|p| p.beat >= end) {
-                        point.beat -= length;
-                    }
-                    lane.push(Breakpoint {
-                        beat: start,
-                        value: last,
-                    });
-                    if start > MIN_BEATS {
-                        lane.push(Breakpoint {
-                            beat: start - MIN_BEATS,
-                            value: first,
-                        });
-                    }
-                } else {
-                    let duplicate = matches!(mode, Ripple::Duplicate);
-                    let copies = if duplicate {
-                        lane.iter()
-                            .copied()
-                            .filter(|p| p.beat >= start && p.beat < end)
-                            .collect::<Vec<_>>()
-                    } else {
-                        Vec::new()
-                    };
-                    let value = envelope(lane, pivot).unwrap();
-                    for point in lane.iter_mut().filter(|p| p.beat >= pivot) {
-                        point.beat = (point.beat + length).min(MAX_BEAT);
-                    }
-                    lane.push(Breakpoint {
-                        beat: pivot,
-                        value: if duplicate { first } else { value },
-                    });
-                    lane.push(Breakpoint {
-                        beat: pivot + length,
-                        value,
-                    });
-                    lane.extend(copies.into_iter().map(|p| Breakpoint {
-                        beat: p.beat + length,
-                        value: p.value,
-                    }));
-                }
-                lane.sort_by(|a, b| a.beat.total_cmp(&b.beat));
-                lane.dedup_by(|a, b| (a.beat - b.beat).abs() < 0.0000001);
+        let lanes =
+            self.project
+                .automation
+                .iter_mut()
+                .flat_map(|track| [&mut track.gain, &mut track.pan])
+                .chain(
+                    self.project.effects.iter_mut().flat_map(|effect| {
+                        effect.automation.iter_mut().map(|lane| &mut lane.points)
+                    }),
+                );
+        for lane in lanes {
+            if lane.is_empty() {
+                continue;
             }
+            let first = envelope(lane, start).unwrap();
+            let last = envelope(lane, end).unwrap();
+            if deleting {
+                lane.retain(|p| p.beat < start || p.beat >= end);
+                for point in lane.iter_mut().filter(|p| p.beat >= end) {
+                    point.beat -= length;
+                }
+                lane.push(Breakpoint {
+                    beat: start,
+                    value: last,
+                });
+                if start > MIN_BEATS {
+                    lane.push(Breakpoint {
+                        beat: start - MIN_BEATS,
+                        value: first,
+                    });
+                }
+            } else {
+                let duplicate = matches!(mode, Ripple::Duplicate);
+                let copies = if duplicate {
+                    lane.iter()
+                        .copied()
+                        .filter(|p| p.beat >= start && p.beat < end)
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                };
+                let value = envelope(lane, pivot).unwrap();
+                for point in lane.iter_mut().filter(|p| p.beat >= pivot) {
+                    point.beat = (point.beat + length).min(MAX_BEAT);
+                }
+                lane.push(Breakpoint {
+                    beat: pivot,
+                    value: if duplicate { first } else { value },
+                });
+                lane.push(Breakpoint {
+                    beat: pivot + length,
+                    value,
+                });
+                lane.extend(copies.into_iter().map(|p| Breakpoint {
+                    beat: p.beat + length,
+                    value: p.value,
+                }));
+            }
+            lane.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+            lane.dedup_by(|a, b| (a.beat - b.beat).abs() < 0.0000001);
         }
 
         if deleting {
@@ -1075,6 +1081,79 @@ impl Workstation {
             self.project.loop_end = end;
         } else {
             self.project.loop_on = !self.project.loop_on;
+        }
+    }
+
+    pub(crate) fn select_loop_material(&mut self) {
+        let Some(last) = self.project.tracks.len().checked_sub(1) else {
+            return;
+        };
+        let start = self.project.loop_start;
+        self.arrange_select(
+            Point {
+                track: self.track.min(last),
+                beat: start,
+            },
+            false,
+        );
+        self.reference_focused = false;
+        self.midi.focused = false;
+        self.arrange.range = Some(Span {
+            anchor: Point {
+                track: 0,
+                beat: start,
+            },
+            tip: Point {
+                track: last,
+                beat: self.project.loop_end,
+            },
+        });
+        self.arrange.loop_focused = true;
+    }
+
+    pub(crate) fn set_loop_bounds(&mut self, start: f64, end: f64) {
+        if (start, end) != (self.project.loop_start, self.project.loop_end) {
+            self.edit();
+            self.project.loop_start = start;
+            self.project.loop_end = end;
+        }
+        self.select_loop_material();
+    }
+
+    fn loop_keys(&mut self, ctx: &Context) {
+        let (start, end) = (self.project.loop_start, self.project.loop_end);
+        let length = end - start;
+        let step = self.arrange_step();
+        let shift = |offset: f64| {
+            let moved = (start + offset).clamp(0.0, MAX_BEAT - length);
+            (moved, moved + length)
+        };
+        let resize = |size: f64| (start, start + size.clamp(MIN_BEATS, MAX_BEAT - start));
+        let action = ctx.input_mut(|input| {
+            let mods = input.modifiers;
+            for (key, plain, command) in [
+                (Key::ArrowLeft, shift(-step), resize(length - step)),
+                (Key::ArrowRight, shift(step), resize(length + step)),
+                (Key::ArrowUp, shift(-length), resize(length * 0.5)),
+                (Key::ArrowDown, shift(length), resize(length * 2.0)),
+            ] {
+                if mods.matches_exact(Modifiers::NONE) && input.consume_key(Modifiers::NONE, key) {
+                    return Some(plain);
+                }
+                if mods.matches_exact(Modifiers::COMMAND)
+                    && input.consume_key(Modifiers::COMMAND, key)
+                {
+                    return Some(command);
+                }
+            }
+            None
+        });
+        if let Some((start, end)) = action {
+            self.set_loop_bounds(start, end);
+            let width = f64::from(self.arrange.width / self.zoom);
+            if start < self.origin || start > self.origin + width {
+                self.origin = (start - width * 0.2).max(0.0);
+            }
         }
     }
 
@@ -1274,9 +1353,32 @@ impl Workstation {
             } else {
                 self.arrange.range = None;
                 self.selection = None;
+                self.arrange.loop_focused = false;
             }
         }
         let shift_cmd = |k| key(Modifiers::COMMAND | Modifiers::SHIFT, k);
+        if shift_cmd(Key::L) {
+            self.select_loop_material();
+        }
+        if cmd(Key::F10) {
+            let start = self
+                .arrange
+                .cursor
+                .beat
+                .clamp(0.0, self.project.loop_end - MIN_BEATS);
+            self.set_loop_bounds(start, self.project.loop_end);
+        }
+        if cmd(Key::F11) {
+            let end = self
+                .arrange
+                .cursor
+                .beat
+                .clamp(self.project.loop_start + MIN_BEATS, MAX_BEAT);
+            self.set_loop_bounds(self.project.loop_start, end);
+        }
+        if self.arrange.loop_focused {
+            self.loop_keys(ctx);
+        }
         if shift_cmd(Key::Delete) {
             self.arrange_ripple(Ripple::Delete, None);
         }
@@ -1315,6 +1417,12 @@ impl Workstation {
         if cmd(Key::J) {
             self.arrange_consolidate();
         }
+        if shift_cmd(Key::J) {
+            self.open_bounce(false);
+        }
+        if key(Modifiers::COMMAND | Modifiers::ALT, Key::J) {
+            self.open_bounce(true);
+        }
         if cmd(Key::R) {
             if let Some(selection) = self.arrange.detail {
                 self.select(selection);
@@ -1338,7 +1446,7 @@ impl Workstation {
         let (copy, cut, paste) = ctx.input(|input| (
             input.events.iter().any(|e| matches!(e, eframe::egui::Event::Copy)),
             input.events.iter().any(|e| matches!(e, eframe::egui::Event::Cut)),
-            input.events.iter().any(|e| matches!(e, eframe::egui::Event::Paste(s) if s == "Tandem Arrangement selection"))
+            input.events.iter().any(|e| matches!(e, eframe::egui::Event::Paste(s) if s == "Nouregen Arrangement selection"))
         ));
         if copy || cmd(Key::C) {
             self.arrange_system_copy(ctx, false);
@@ -1419,7 +1527,12 @@ impl Workstation {
                 }
             };
             if fold_all || self.device_master {
-                toggle(&mut self.arrange.master_height);
+                let height = if self.arrange.master_height >= MASTER_CONTROLS_MIN_HEIGHT {
+                    FOLDED_ROW_HEIGHT
+                } else {
+                    ROW_HEIGHT
+                };
+                self.arrange_set_master_height(height);
             }
             if fold_all {
                 self.arrange.heights.iter_mut().for_each(toggle);
@@ -1435,7 +1548,7 @@ impl Workstation {
                 }
             }
         }
-        if self.project.tracks.is_empty() {
+        if self.project.tracks.is_empty() || self.arrange.loop_focused {
             return;
         }
         for (key_code, direction) in [(Key::ArrowLeft, -1.0), (Key::ArrowRight, 1.0)] {

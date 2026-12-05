@@ -150,13 +150,17 @@ impl Workstation {
                     );
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(!title.trim().is_empty(), egui::Button::new("Save"))
+                            .add_enabled(
+                                !title.trim().is_empty(),
+                                centered_button(egui::Button::new("Save")),
+                            )
                             .clicked()
                         {
                             self.library.save_label(title.clone());
                             keep = false;
                         }
-                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(Key::Escape))
+                        if text_button(ui, "Cancel").clicked()
+                            || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             keep = false;
                         }
@@ -311,7 +315,7 @@ impl Workstation {
                     self.library.checkpoint(before);
                 }
                 if compact(ui, "+ Save", false)
-                    .on_hover_text("Save this view as a Library label")
+                    .info_tip("Save this view as a Library label")
                     .clicked()
                 {
                     self.library.label_name = Some(self.library.query.text.clone());
@@ -383,7 +387,7 @@ impl Workstation {
                             source_row(ui, name, icon, None, scope == self.library.query.scope);
                         if scope == Scope::Plugins {
                             response.context_menu(|ui| {
-                                if ui.button("Rescan installed VST3 plug-ins").clicked() {
+                                if text_button(ui, "Rescan installed VST3 plug-ins").clicked() {
                                     self.library.rescan_plugins();
                                     ui.close();
                                 }
@@ -458,17 +462,17 @@ impl Workstation {
                             None,
                             scope == self.library.query.scope,
                         )
-                        .on_hover_text(folder.display().to_string());
+                        .info_tip(folder.display().to_string());
                         if response.clicked() {
                             self.library.navigate(scope);
                             ui.close_kind(egui::UiKind::Menu);
                         }
                         response.context_menu(|ui| {
-                            if ui.button("Rescan folders").clicked() {
+                            if text_button(ui, "Rescan folders").clicked() {
                                 self.library.reindex();
                                 ui.close();
                             }
-                            if ui.button("Remove from Places").clicked() {
+                            if text_button(ui, "Remove from Places").clicked() {
                                 self.library.remove_folder(&folder);
                                 ui.close();
                             }
@@ -492,7 +496,7 @@ impl Workstation {
                                 ui.close_kind(egui::UiKind::Menu);
                             }
                             response.context_menu(|ui| {
-                                if ui.button("Remove saved view").clicked() {
+                                if text_button(ui, "Remove saved view").clicked() {
                                     self.library.config.searches.remove(i);
                                     self.library.persist();
                                     ui.close();
@@ -648,13 +652,13 @@ impl Workstation {
                 RichText::new(format!("{} · {}", asset.name, asset.location))
                     .color(control_skin::palette(ui.ctx()).ink(MUTED)),
             );
-            if ui.button("Load into project").clicked() {
+            if text_button(ui, "Load into project").clicked() {
                 self.insert_asset(asset.key.clone(), None, None);
                 ui.close();
             }
             if !asset.key.is_plugin()
                 && !matches!(asset.key, AssetKey::Builtin(_))
-                && ui.button("Audition").clicked()
+                && text_button(ui, "Audition").clicked()
             {
                 self.select_asset(asset.key.clone(), true);
                 ui.close();
@@ -681,7 +685,7 @@ impl Workstation {
                 });
             }
             if asset.key.persistent() {
-                if ui.button("Edit tags").clicked() {
+                if text_button(ui, "Edit tags").clicked() {
                     self.library.show_tags = true;
                     if !selected {
                         self.select_asset(asset.key.clone(), false);
@@ -809,7 +813,7 @@ impl Workstation {
                         if !current.is_empty() {
                             ui.menu_button("Remove", |ui| {
                                 for tag in &current {
-                                    if ui.button(tag).clicked() {
+                                    if text_button(ui, tag).clicked() {
                                         self.library.edit_tag(&key, tag, true);
                                         ui.close();
                                     }
@@ -836,7 +840,7 @@ impl Workstation {
                 egui::Label::new(RichText::new(warning).color(Color32::LIGHT_RED).size(10.0))
                     .truncate(),
             )
-            .on_hover_text(warning);
+            .info_tip(warning);
         }
         ui.add_space((ui.available_height() - PREVIEW_HEIGHT).max(0.0));
         let preview_fill = control_skin::palette(ui.ctx()).recess();
@@ -856,8 +860,8 @@ impl Workstation {
                     visual.corner_radius = egui::CornerRadius::same(3);
                     visual.expansion = 0.0;
                 }
-                if ui.add_sized(vec2(43.0, icons::BUTTON_SIZE.y), egui::Button::new("Auto").selected(self.library.auto_preview))
-                    .on_hover_text("Audition when navigating with the keyboard. Clicking a sample always plays it.")
+                if ui.add_sized(vec2(43.0, icons::BUTTON_SIZE.y), centered_button(egui::Button::new("Auto").selected(self.library.auto_preview)))
+                    .info_tip("Audition when navigating with the keyboard. Clicking a sample always plays it.")
                     .clicked()
                 {
                     self.library.auto_preview = !self.library.auto_preview;
@@ -891,7 +895,8 @@ impl Workstation {
                             .fixed_decimals(0)
                             .suffix(" dB"),
                     )
-                    .on_hover_text("Preview level");
+                    .control_info("Preview Level", "Adjusts the Library audition level.")
+                    .value_tip(format!("{:.0} dB", self.library.preview_gain));
                     if self.library.persist_workspace && (gain.drag_stopped() || gain.changed() && !gain.dragged()) {
                         crate::browser::save_workspace_value("preview-gain", &self.library.preview_gain.to_string());
                     }
@@ -914,7 +919,16 @@ impl Workstation {
             if matches!(clip.source, Source::Audio { .. }) {
                 audio_waveform(&p.with_clip_rect(area), area, clip, 120.0, MINT, 1.7);
             } else {
-                block(&p.with_clip_rect(area), area, clip, BLUE, false, 120.0, 1.0);
+                block(
+                    &p.with_clip_rect(area),
+                    area,
+                    clip,
+                    BLUE,
+                    false,
+                    120.0,
+                    1.0,
+                    ARRANGEMENT_TITLE_HEIGHT,
+                );
             }
             if let Some(at) = pos {
                 let x = area.left() + area.width() * (at / clip.beats).clamp(0.0, 1.0) as f32;
@@ -951,7 +965,7 @@ impl Workstation {
                 let at = r.center() - label.size() * 0.5;
                 p.galley(at, label, control_skin::palette(ui.ctx()).ink(MUTED));
             }
-            response.on_hover_text(detail);
+            response.info_tip(detail);
         }
     }
 }

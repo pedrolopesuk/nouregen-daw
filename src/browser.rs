@@ -227,6 +227,9 @@ pub(crate) fn instrument_name(i: usize) -> &'static str {
         "Electric Keys",
         "Studio Acoustic",
         "Analog Rhythm",
+        "Analog Pulse",
+        "FM Pluck",
+        "Dub Organ",
     ][i]
 }
 
@@ -704,24 +707,29 @@ impl Browser {
             system.push(Asset {
                 key: AssetKey::Instrument(i),
                 name: instrument_name(i).into(),
-                location: "Tandem Devices".into(),
+                location: "Nouregen Devices".into(),
                 tags: vec!["Instrument".into(), "MIDI".into(), category.into()],
             });
         }
         for (i, device) in crate::core_library::DEVICES.iter().enumerate() {
+            let mut tags = vec![
+                if device.midi {
+                    "MIDI Effect"
+                } else {
+                    "Audio Effect"
+                }
+                .into(),
+                device.family.into(),
+            ];
+            if device.id == crate::core_library::eq12::KEY {
+                tags.push("EQ8".into());
+                tags.push("EQ12".into());
+            }
             system.push(Asset {
                 key: AssetKey::Builtin(i),
                 name: device.name.into(),
-                location: "Tandem Devices".into(),
-                tags: vec![
-                    if device.midi {
-                        "MIDI Effect"
-                    } else {
-                        "Audio Effect"
-                    }
-                    .into(),
-                    device.family.into(),
-                ],
+                location: "Nouregen Devices".into(),
+                tags,
             });
         }
         for (i, (name, tag, pack, _)) in crate::core_library::sample_catalog().enumerate() {

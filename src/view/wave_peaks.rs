@@ -1,16 +1,17 @@
 use eframe::egui;
 use std::sync::{Arc, Weak};
 
-type Peak = [f32; 2];
+pub(super) type Peak = [[f32; 2]; 2];
+pub(super) const EMPTY: Peak = [[f32::INFINITY, f32::NEG_INFINITY]; 2];
 const BASE: usize = 64;
-const MAX_FRAMES: usize = 4_000_000;
+const CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SOURCES: usize = 64;
 const CACHE: &str = "tandem-wave-peaks";
 
 type CachedSources = Vec<(Weak<Vec<[f32; 2]>>, Arc<Peaks>)>;
 
 pub(super) fn source(ctx: &egui::Context, frames: &Arc<Vec<[f32; 2]>>) -> Option<Arc<Peaks>> {
-    if !(BASE..=MAX_FRAMES).contains(&frames.len()) {
+    if frames.len() < BASE {
         return None;
     }
     let key = Arc::downgrade(frames);
@@ -24,10 +25,12 @@ pub(super) fn source(ctx: &egui::Context, frames: &Arc<Vec<[f32; 2]>>) -> Option
             return Some(result);
         }
         cache.retain(|(source, _)| source.strong_count() > 0);
-        if cache.len() >= MAX_SOURCES {
-            cache.remove(0);
-        }
         let peaks = Arc::new(Peaks::new(frames));
+        let bytes = peaks.bytes();
+        let mut used = cache.iter().map(|(_, peaks)| peaks.bytes()).sum::<usize>();
+        while !cache.is_empty() && (cache.len() >= MAX_SOURCES || used + bytes > CACHE_BYTES) {
+            used -= cache.remove(0).1.bytes();
+        }
         cache.push((key, Arc::clone(&peaks)));
         Some(peaks)
     })
@@ -35,15 +38,24 @@ pub(super) fn source(ctx: &egui::Context, frames: &Arc<Vec<[f32; 2]>>) -> Option
 
 pub(super) struct Peaks(Vec<Vec<Peak>>);
 
-fn merge([lo, hi]: Peak, [left, right]: Peak) -> Peak {
-    [lo.min(left).min(right), hi.max(left).max(right)]
+pub(super) fn sample([left, right]: [f32; 2]) -> Peak {
+    [[left, left], [right, right]]
+}
+
+pub(super) fn merge(a: Peak, b: Peak) -> Peak {
+    std::array::from_fn(|channel| {
+        [
+            a[channel][0].min(b[channel][0]),
+            a[channel][1].max(b[channel][1]),
+        ]
+    })
 }
 
 impl Peaks {
     fn new(frames: &[[f32; 2]]) -> Self {
         let base = frames
             .chunks_exact(BASE)
-            .map(|chunk| chunk.iter().copied().fold([0.0; 2], merge))
+            .map(|chunk| chunk.iter().copied().map(sample).fold(EMPTY, merge))
             .collect::<Vec<_>>();
         let mut levels = vec![base];
         while let Some(level) = levels.last().filter(|level| level.len() > 1) {
@@ -56,11 +68,18 @@ impl Peaks {
         Self(levels)
     }
 
+    fn bytes(&self) -> usize {
+        self.0
+            .iter()
+            .map(|level| level.len() * size_of::<Peak>())
+            .sum()
+    }
+
     pub(super) fn between(&self, frames: &[[f32; 2]], mut start: usize, end: usize) -> Peak {
-        let mut peak = [0.0; 2];
+        let mut peak = EMPTY;
         let aligned = start.next_multiple_of(BASE).min(end);
         for &frame in &frames[start..aligned] {
-            peak = merge(peak, frame);
+            peak = merge(peak, sample(frame));
         }
         start = aligned;
         for (level, peaks) in self.0.iter().enumerate().rev() {
@@ -70,7 +89,11 @@ impl Peaks {
                 start += span;
             }
         }
-        frames[start..end].iter().copied().fold(peak, merge)
+        frames[start..end]
+            .iter()
+            .copied()
+            .map(sample)
+            .fold(peak, merge)
     }
 }
 
@@ -88,8 +111,13 @@ mod tests {
         for (start, end) in [(16, 1000), (64, 1024), (90, 1055), (942, 943), (1025, 1055)] {
             assert_eq!(
                 peaks.between(&samples, start, end),
-                samples[start..end].iter().copied().fold([0.0; 2], merge)
+                samples[start..end]
+                    .iter()
+                    .copied()
+                    .map(sample)
+                    .fold(EMPTY, merge)
             );
         }
+        assert_eq!(peaks.between(&samples, 73, 943), [[-0.8, 0.2], [0.05, 0.9]]);
     }
 }

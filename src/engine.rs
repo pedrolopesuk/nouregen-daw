@@ -1,4 +1,4 @@
-use crate::effects::{self, BLOCK, DynamicsMeter, Graph};
+use crate::effects::{self, BLOCK, DeviceMeter, Graph};
 use crate::input::MonitorFeed;
 use crate::project::{AnyError, Clip, Instrument, MAX_BEAT, MAX_TRACKS, Project, Source, envelope};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
 };
 
@@ -19,9 +19,26 @@ const MASTER_METERS: usize = MAX_TRACKS;
 const TRACK_STEREO: usize = MASTER_METERS + 2;
 const CHANNELS: usize = TRACK_STEREO + MAX_TRACKS * 2;
 const EXPORT_RATE: u32 = 48_000;
+pub(crate) const EXPORT_RATES: [u32; 5] = [44_100, 48_000, 88_200, 96_000, 192_000];
 
 mod loudness;
+mod master_meter;
+mod offline;
+#[cfg(test)]
+mod offline_bench;
+mod spectrum;
 pub(crate) use loudness::{MasteringLevels, MixMeasurements, analysis_sections, measure_mix};
+pub(crate) use offline::{BounceOptions, BounceScope, Bounced, Tail as BounceTail, bounce};
+pub(crate) use offline::{
+    ExportOptions, Mode as RenderMode, Preferences as RenderPreferences, Progress as RenderProgress,
+};
+pub(crate) use offline::{
+    cache_directory as render_cache_directory, cache_size as render_cache_size,
+    clear_cache as clear_render_cache, on_battery as render_on_battery, realtime_plugins,
+    warm as warm_render_cache,
+};
+pub(crate) use offline::{consolidate_audio, consolidation_rate};
+pub(crate) use spectrum::fft_bit_reversed;
 
 #[derive(Clone, Copy)]
 pub enum Command {
@@ -73,6 +90,7 @@ pub struct Snapshot {
     gains: [[f32; 2]; MAX_TRACKS],
     master: f32,
     overlapping: [bool; MAX_TRACKS],
+    advance: f32,
 }
 
 impl Snapshot {
@@ -113,6 +131,7 @@ impl Snapshot {
         }
         Self {
             master: db(project.master),
+            advance: crate::channel_strip::advance_reserve(&project),
             project,
             gains,
             overlapping,
@@ -127,18 +146,74 @@ impl Snapshot {
         )
         .map_or(self.master, db)
     }
+
+    fn track_gain(&self, index: usize, beat: f64, arrangement: bool) -> [f32; 2] {
+        let mut gain = self.gains[index];
+        if gain != [0.0; 2]
+            && arrangement
+            && let Some(auto) = self.project.automation.get(index)
+            && !(auto.gain.is_empty() && auto.pan.is_empty())
+        {
+            let track = &self.project.tracks[index];
+            let level = db(envelope(&auto.gain, beat).unwrap_or(track.gain));
+            let pan = envelope(&auto.pan, beat).unwrap_or(track.pan);
+            gain = [level * (1.0 - pan.max(0.0)), level * (1.0 + pan.min(0.0))];
+        }
+        gain
+    }
 }
 
 fn db(value: f32) -> f32 {
-    10.0_f32.powf(value / 20.0)
+    if value == crate::project::SILENT_GAIN_DB {
+        0.0
+    } else {
+        10.0_f32.powf(value / 20.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct MonitorOutput {
+    pub(crate) gain: f32,
+    pub(crate) mono: bool,
+    pub(crate) reference: bool,
+}
+
+impl MonitorOutput {
+    fn pack(self) -> u64 {
+        u64::from(self.gain.to_bits())
+            | (u64::from(self.mono) << 32)
+            | (u64::from(self.reference) << 33)
+    }
+
+    fn unpack(bits: u64) -> Self {
+        Self {
+            gain: f32::from_bits(bits as u32),
+            mono: bits & (1 << 32) != 0,
+            reference: bits & (1 << 33) != 0,
+        }
+    }
+
+    fn sample(self, program: [f32; 2], reference: [f32; 2]) -> [f32; 2] {
+        let frame = if self.reference {
+            reference
+        } else if self.mono {
+            [(program[0] + program[1]) * 0.5; 2]
+        } else {
+            program
+        };
+        frame.map(|sample| (sample * self.gain).clamp(-1.0, 1.0))
+    }
 }
 
 pub struct Telemetry {
+    monitor_output: AtomicU64,
     beat: AtomicU32,
     playing: AtomicBool,
     fault: AtomicBool,
     effect_fault: AtomicBool,
     master_clipped: AtomicBool,
+    cpu_load: AtomicU32,
+    pub(crate) master_meter: Arc<master_meter::MasterMeter>,
     peaks: [AtomicU32; CHANNELS],
     power: [AtomicU32; CHANNELS],
     slots: [AtomicU32; MAX_TRACKS],
@@ -146,21 +221,38 @@ pub struct Telemetry {
 impl Telemetry {
     fn new() -> Self {
         Self {
+            monitor_output: AtomicU64::new(
+                MonitorOutput {
+                    gain: 1.0,
+                    mono: false,
+                    reference: false,
+                }
+                .pack(),
+            ),
             beat: AtomicU32::new(0),
             playing: AtomicBool::new(false),
             fault: AtomicBool::new(false),
             effect_fault: AtomicBool::new(false),
             master_clipped: AtomicBool::new(false),
+            cpu_load: AtomicU32::new(0),
+            master_meter: Arc::default(),
             peaks: std::array::from_fn(|_| AtomicU32::new(0)),
             power: std::array::from_fn(|_| AtomicU32::new(0)),
             slots: std::array::from_fn(|_| AtomicU32::new(pack(ARRANGEMENT, NO_QUEUE))),
         }
+    }
+
+    pub(crate) fn set_monitor_output(&self, output: MonitorOutput) {
+        self.monitor_output.store(output.pack(), Relaxed);
     }
     pub fn beat(&self) -> f64 {
         f64::from(f32::from_bits(self.beat.load(Relaxed)))
     }
     pub fn playing(&self) -> bool {
         self.playing.load(Relaxed)
+    }
+    pub(crate) fn cpu_load(&self) -> f32 {
+        f32::from_bits(self.cpu_load.load(Relaxed))
     }
     pub fn failed(&self) -> bool {
         self.fault.load(Relaxed)
@@ -437,16 +529,7 @@ impl Transport {
                 launch.queued = NO_QUEUE;
                 launch.started = self.phase;
             }
-            let mut gain = snapshot.gains[index];
-            if gain != [0.0; 2]
-                && launch.active == ARRANGEMENT
-                && let Some(auto) = project.automation.get(index)
-                && !(auto.gain.is_empty() && auto.pan.is_empty())
-            {
-                let level = db(envelope(&auto.gain, self.beat).unwrap_or(track.gain));
-                let pan = envelope(&auto.pan, self.beat).unwrap_or(track.pan);
-                gain = [level * (1.0 - pan.max(0.0)), level * (1.0 + pan.min(0.0))];
-            }
+            let gain = snapshot.track_gain(index, self.beat, launch.active == ARRANGEMENT);
             if gain == [0.0; 2] {
                 continue;
             }
@@ -555,6 +638,7 @@ struct MeterSamples {
     clipped: [u32; 2],
     invalid_master_samples: u32,
     track_cross_power: [f64; MAX_TRACKS],
+    track_overloads: [u32; MAX_TRACKS],
 }
 
 impl Default for MeterSamples {
@@ -565,6 +649,7 @@ impl Default for MeterSamples {
             clipped: [0; 2],
             invalid_master_samples: 0,
             track_cross_power: [0.0; MAX_TRACKS],
+            track_overloads: [0; MAX_TRACKS],
         }
     }
 }
@@ -600,6 +685,7 @@ fn record_track_levels(levels: &mut MeterSamples, track: usize, [left, right]: [
     levels.peaks[track] = levels.peaks[track].max(left.abs().max(right.abs()));
     levels.record(stereo, left);
     levels.record(stereo + 1, right);
+    levels.track_overloads[track] += u32::from(left.abs() > 1.0) + u32::from(right.abs() > 1.0);
     if left.is_finite() && right.is_finite() {
         levels.track_cross_power[track] += f64::from(left) * f64::from(right);
     }
@@ -625,21 +711,84 @@ fn render_block(
     live: bool,
     output: &mut [[f32; 2]],
     mut monitor: Option<&mut MonitorFeed>,
+    mut reference: Option<&mut [[f32; 2]]>,
 ) -> bool {
-    let active = graph.active(&snapshot.project);
+    let ordinary = graph.active(&snapshot.project);
+    let matrix_enabled = graph.matrix.is_some();
+    let mut active = ordinary;
+    if matrix_enabled || graph.timing.is_some() {
+        active[..snapshot.project.tracks.len()].fill(true);
+    }
     let playing = transport.playing && !transport.playhead_held;
+    let beat = transport.beat;
+    if graph.timing.is_some() {
+        let plan = graph.timing_plan(&snapshot.project, beat, snapshot.advance);
+        if let Some(timing) = &mut graph.timing {
+            timing.prepare(
+                &snapshot.project,
+                plan,
+                beat,
+                monitor.as_ref().map(|feed| feed.track),
+            );
+        }
+    }
     if monitor.is_none() && !active.iter().any(|&x| x) {
-        for frame in output {
+        for (index, frame) in output.iter_mut().enumerate() {
+            if let Some(dry) = reference.as_deref_mut() {
+                dry[index] = reference_at(transport, &snapshot.project);
+            }
             *frame = transport.sample(snapshot, rate, levels, live);
         }
         return true;
     }
     let mut taps = [[Tap::default(); MAX_TRACKS]; BLOCK];
     let mut master_gains = [0.0; BLOCK];
-    for ((raw, taps), master) in output.iter_mut().zip(&mut taps).zip(&mut master_gains) {
+    for (index, ((raw, taps), master)) in output
+        .iter_mut()
+        .zip(&mut taps)
+        .zip(&mut master_gains)
+        .enumerate()
+    {
+        if let Some(dry) = reference.as_deref_mut() {
+            dry[index] = reference_at(transport, &snapshot.project);
+        }
         *master = snapshot.master_at(transport.beat);
         let input = monitor.as_mut().map(|feed| (feed.track, feed.next(rate)));
         *raw = transport.mix_frame(snapshot, rate, levels, live, Some((&active, taps)), input);
+    }
+    let ok = process_prepared(
+        snapshot,
+        graph,
+        levels,
+        output,
+        &taps,
+        &mut master_gains,
+        &active,
+        &ordinary,
+        playing,
+        beat,
+    );
+    for (frame, gain) in output.iter_mut().zip(master_gains) {
+        transport.add_preview(frame, rate);
+        *frame = finish_frame(*frame, gain, levels);
+    }
+    ok
+}
+
+fn process_prepared(
+    snapshot: &Snapshot,
+    graph: &mut Graph,
+    levels: &mut MeterSamples,
+    output: &mut [[f32; 2]],
+    taps: &[[Tap; MAX_TRACKS]],
+    master_gains: &mut [f32],
+    active: &[bool; MAX_TRACKS + 1],
+    ordinary: &[bool; MAX_TRACKS + 1],
+    playing: bool,
+    beat: f64,
+) -> bool {
+    if let Some(timing) = &mut graph.timing {
+        timing.delay_direct(output, master_gains);
     }
     let mut wet = [[0.0; 2]; BLOCK];
     let mut ok = true;
@@ -651,23 +800,93 @@ fn render_block(
         for (frame, wet) in wet[..count].iter_mut().enumerate() {
             *wet = taps[frame][track].dry;
         }
-        ok &= graph.run(&snapshot.project, track, &mut wet[..count], playing);
-        for (frame, mix) in output.iter_mut().enumerate() {
+        if let Some(timing) = &mut graph.timing {
+            timing.process_input(track, &mut wet[..count]);
+        }
+        if ordinary[track] {
+            ok &= graph.run(&snapshot.project, track, &mut wet[..count], playing, beat);
+        }
+        for (frame, sample) in wet[..count].iter_mut().enumerate() {
             let gain = taps[frame][track].gain;
-            let pair = [wet[frame][0] * gain[0], wet[frame][1] * gain[1]];
-            record_track_levels(levels, track, pair);
-            mix[0] += pair[0];
-            mix[1] += pair[1];
+            sample[0] *= gain[0];
+            sample[1] *= gain[1];
+        }
+        if let Some(timing) = &mut graph.timing {
+            timing.delay_track(track, &mut wet[..count]);
+        }
+        if let Some(matrix) = &mut graph.matrix {
+            matrix.channel(track)[..count].copy_from_slice(&wet[..count]);
+        } else {
+            for (mix, &pair) in output.iter_mut().zip(&wet[..count]) {
+                record_track_levels(levels, track, pair);
+                mix[0] += pair[0];
+                mix[1] += pair[1];
+            }
         }
     }
-    if active[effects::MASTER] {
-        ok &= graph.run(&snapshot.project, effects::MASTER, output, playing);
+    if let Some(matrix) = &mut graph.matrix {
+        matrix.run(&snapshot.project, beat, output, master_gains);
+        for track in 0..snapshot.project.tracks.len() {
+            for (mix, pair) in output.iter_mut().zip(matrix.channel(track)) {
+                record_track_levels(levels, track, *pair);
+                mix[0] += pair[0];
+                mix[1] += pair[1];
+            }
+        }
     }
-    for (frame, gain) in output.iter_mut().zip(master_gains) {
-        transport.add_preview(frame, rate);
-        *frame = finish_frame(*frame, gain, levels);
+    if ordinary[effects::MASTER] {
+        ok &= graph.run(&snapshot.project, effects::MASTER, output, playing, beat);
+    }
+    if let Some(timing) = &mut graph.timing {
+        timing.finish(output, master_gains);
     }
     ok
+}
+
+fn reference_at(transport: &Transport, project: &Project) -> [f32; 2] {
+    if !transport.playing || transport.playhead_held {
+        return [0.0; 2];
+    }
+    let beat = transport
+        .locator
+        .filter(|&(_, when)| transport.phase + 1e-9 >= when)
+        .map_or(transport.beat, |(beat, _)| beat.min(MAX_BEAT - 0.001));
+    let lane = &project.reference;
+    let Some(reference) = lane
+        .clips
+        .iter()
+        .rev()
+        .find(|clip| beat >= clip.start && beat < clip.end(project.tempo))
+    else {
+        return [0.0; 2];
+    };
+    let position = (beat - reference.start) * (60.0 / project.tempo) * f64::from(reference.rate);
+    let index = position.floor() as usize;
+    if index >= reference.length {
+        return [0.0; 2];
+    }
+    let Some(&a) = reference.frames.get(reference.offset + index) else {
+        return [0.0; 2];
+    };
+    let b = if index + 1 < reference.length {
+        reference
+            .frames
+            .get(reference.offset + index + 1)
+            .copied()
+            .unwrap_or(a)
+    } else {
+        a
+    };
+    let fraction = position.fract() as f32;
+    let [left, right] =
+        std::array::from_fn(|channel| a[channel] + (b[channel] - a[channel]) * fraction);
+    let frame = match lane.channel {
+        crate::project::ReferenceChannel::Left => [left; 2],
+        crate::project::ReferenceChannel::Right => [right; 2],
+        crate::project::ReferenceChannel::Center if lane.mono => [(left + right) * 0.5; 2],
+        crate::project::ReferenceChannel::Center => [left, right],
+    };
+    frame.map(|sample| sample * db(lane.gain))
 }
 
 pub(crate) fn render_clip(
@@ -679,14 +898,16 @@ pub(crate) fn render_clip(
     let seconds_per_beat = 60.0 / tempo;
     match &clip.source {
         Source::Audio { frames, rate } => {
-            let position = (clip.offset + beat * seconds_per_beat) * f64::from(*rate);
+            let position =
+                (clip.offset + beat * seconds_per_beat * clip.audio.speed) * f64::from(*rate);
             let index = position as usize;
             let Some(&a) = frames.get(index) else {
                 return [0.0; 2];
             };
             let b = frames.get(index + 1).copied().unwrap_or([0.0; 2]);
             let t = position.fract() as f32;
-            let gain = clip.fade_gain(beat * seconds_per_beat, clip.beats * seconds_per_beat);
+            let gain = clip.fade_gain(beat * seconds_per_beat, clip.beats * seconds_per_beat)
+                * clip.audio.gain;
             [
                 (a[0] + (b[0] - a[0]) * t) * gain,
                 (a[1] + (b[1] - a[1]) * t) * gain,
@@ -725,19 +946,35 @@ pub(crate) fn render_clip(
                 }
                 return signal;
             }
-            let mut signal = 0.0;
-            for note in notes {
-                let local = beat + clip.offset - note.beat;
-                if local >= 0.0 && local < note.length {
-                    let t = (local * seconds_per_beat) as f32;
-                    let remaining = ((note.length - local) * seconds_per_beat) as f32;
-                    let envelope = (t / 0.006).min(1.0) * (remaining / 0.018).min(1.0);
-                    signal += voice(instrument, note.pitch, t) * envelope * note.velocity;
-                }
-            }
-            [signal * boundary; 2]
+            synth_notes(
+                instrument,
+                notes,
+                beat + clip.offset,
+                seconds_per_beat,
+                boundary,
+            )
         }
     }
+}
+
+fn synth_notes(
+    instrument: Instrument,
+    notes: &[crate::project::Note],
+    cursor: f64,
+    seconds_per_beat: f64,
+    boundary: f32,
+) -> [f32; 2] {
+    let mut signal = 0.0;
+    for note in notes {
+        let local = cursor - note.beat;
+        if local >= 0.0 && local < note.length {
+            let t = (local * seconds_per_beat) as f32;
+            let remaining = ((note.length - local) * seconds_per_beat) as f32;
+            let envelope = (t / 0.006).min(1.0) * (remaining / 0.018).min(1.0);
+            signal += voice(instrument, note.pitch, t) * envelope * note.velocity;
+        }
+    }
+    [signal * boundary; 2]
 }
 
 fn voice(instrument: Instrument, pitch: u8, t: f32) -> f32 {
@@ -771,6 +1008,29 @@ fn voice(instrument: Instrument, pitch: u8, t: f32) -> f32 {
             (fundamental + (phase * 2.003).sin() * 0.31 + (phase * 4.01).sin() * 0.13)
                 * (-t * 1.2).exp()
                 * 0.25
+        }
+        Instrument::AnalogPulse => {
+            let mut signal = fundamental;
+            let brightness = (-t * 11.0).exp();
+            for harmonic in [3.0, 5.0, 7.0, 9.0] {
+                if freq * harmonic < 8_000.0 {
+                    signal += (phase * harmonic).sin() * brightness / harmonic;
+                }
+            }
+            signal * (0.33 + 0.14 * (-t * 6.0).exp())
+        }
+        Instrument::FmPluck => {
+            let index = (0.7 + 2.5 * (-t * 19.0).exp()) * (1.0 - (freq / 4_000.0).min(1.0));
+            (phase + (phase * 2.01).sin() * index).sin() * (-t * 6.0).exp() * 0.41
+        }
+        Instrument::DubOrgan => {
+            let mut signal = fundamental;
+            for (harmonic, gain) in [(2.0, 0.43), (3.0, 0.18), (4.0, 0.11)] {
+                if freq * harmonic < 8_000.0 {
+                    signal += (phase * harmonic).sin() * gain;
+                }
+            }
+            signal * (0.20 + 0.08 * (-t * 12.0).exp())
         }
         _ => {
             (fundamental + (phase * 2.01).sin() * 0.45 * (-t * 9.0).exp()) * (-t * 3.6).exp() * 0.54
@@ -812,7 +1072,8 @@ pub struct Engine {
     effect_keys: Vec<EffectKey>,
     pub(crate) plugins: Vec<Option<crate::effects::PluginHandle>>,
     pub(crate) plugin_editors: Vec<bool>,
-    pub(crate) dynamics_meters: Vec<Option<Arc<effects::DynamicsMeter>>>,
+    pub(crate) device_meters: Vec<Option<Arc<effects::DeviceMeter>>>,
+    pub(crate) matrix_meters: Vec<Option<Arc<crate::matrix::Meter>>>,
     pub(crate) plugin_revision: u64,
     pub effect_error: Option<String>,
     pub meter: Arc<Telemetry>,
@@ -898,19 +1159,24 @@ impl Engine {
         let effect_error = graph.failures.first().cloned();
         let plugins = graph.plugins();
         let plugin_editors = graph.plugin_editors();
-        let dynamics_meters = graph.dynamics_meters();
+        let device_meters = graph.device_meters();
+        let matrix_meters = graph.matrix_meters();
         let effect_keys = effect_keys(project);
         let (tx, mut rx) = RingBuffer::new(64);
         let (mut recycle, retired) = RingBuffer::new(64);
         let meter = Arc::new(Telemetry::new());
         let output_meter = Arc::clone(&meter);
+        let mut master_feed = master_meter::start(rate, Arc::clone(&meter.master_meter));
+        let mut cpu_load = 0.0_f32;
         let mut transport = Transport::default();
         let transition_samples = (rate / 250).max(1);
         let mut output_transition = OutputTransition::default();
+        let mut previous_monitor_output = output_meter.monitor_output.load(Relaxed);
         let mut monitor: Option<Box<MonitorFeed>> = None;
         let mut held = None;
         let channels = usize::from(config.channels);
         let mut callback = move |sample_count: usize, output: &mut dyn FnMut(usize, f32)| {
+            let started = std::time::Instant::now();
             // Return old graphs so the audio callback never frees project allocations.
             loop {
                 if let Some(previous) = held.take()
@@ -934,6 +1200,12 @@ impl Engine {
                                 | Command::PlayTo(..)
                         ) {
                             output_transition.begin(transition_samples);
+                            if let Some(matrix) = &mut graph.matrix {
+                                matrix.reset();
+                            }
+                            if let Some(timing) = &mut graph.timing {
+                                timing.reset();
+                            }
                         }
                         transport.command(command, &snapshot.project);
                     }
@@ -943,8 +1215,17 @@ impl Engine {
             }
             let mut levels = MeterSamples::default();
             let mut frames = [[0.0; 2]; BLOCK];
+            let mut reference = [[0.0; 2]; BLOCK];
+            let monitor_bits = output_meter.monitor_output.load(Relaxed);
+            if monitor_bits != previous_monitor_output {
+                output_transition.begin(transition_samples);
+                previous_monitor_output = monitor_bits;
+            }
+            let monitor_output = MonitorOutput::unpack(monitor_bits);
             for start in (0..sample_count).step_by(BLOCK * channels) {
                 let count = (sample_count - start).div_ceil(channels).min(BLOCK);
+                let previous_clips: u32 = levels.clipped.iter().sum();
+                let measuring = transport.playing || monitor.is_some();
                 if !render_block(
                     &mut transport,
                     &snapshot,
@@ -954,11 +1235,17 @@ impl Engine {
                     true,
                     &mut frames[..count],
                     monitor.as_deref_mut(),
+                    monitor_output.reference.then_some(&mut reference[..count]),
                 ) {
                     output_meter.effect_fault.store(true, Relaxed);
                 }
+                if measuring && let Some(feed) = &mut master_feed {
+                    let clipped = levels.clipped.iter().sum::<u32>() - previous_clips;
+                    feed.push(&frames[..count], u64::from(clipped));
+                }
                 for (i, &frame) in frames[..count].iter().enumerate() {
-                    let [l, r] = output_transition.apply(frame, transition_samples);
+                    let audible = monitor_output.sample(frame, reference[i]);
+                    let [l, r] = output_transition.apply(audible, transition_samples);
                     let offset = start + i * channels;
                     if channels == 1 {
                         output(offset, (l + r) * 0.5);
@@ -990,6 +1277,13 @@ impl Engine {
             );
             for (i, slot) in transport.slots.iter().enumerate() {
                 output_meter.slots[i].store(pack(slot.active, slot.queued), Relaxed);
+            }
+            let budget = sample_count.div_ceil(channels) as f32 / rate as f32;
+            if budget > 0.0 {
+                let used = started.elapsed().as_secs_f32() / budget;
+                let weight = (budget * 7.0).min(1.0);
+                cpu_load += (used - cpu_load) * weight;
+                output_meter.cpu_load.store(cpu_load.to_bits(), Relaxed);
             }
         };
         let fault = Arc::clone(&meter);
@@ -1025,7 +1319,8 @@ impl Engine {
             effect_keys,
             plugins,
             plugin_editors,
-            dynamics_meters,
+            device_meters,
+            matrix_meters,
             plugin_revision: 0,
             effect_error,
             meter,
@@ -1047,7 +1342,8 @@ impl Engine {
             self.effect_error = graph.failures.first().cloned();
             self.plugins = graph.plugins();
             self.plugin_editors = graph.plugin_editors();
-            self.dynamics_meters = graph.dynamics_meters();
+            self.device_meters = graph.device_meters();
+            self.matrix_meters = graph.matrix_meters();
             self.plugin_revision = self.plugin_revision.wrapping_add(1);
             self.effect_keys = keys;
             Some(graph)
@@ -1064,6 +1360,21 @@ impl Engine {
 
     pub fn monitor(&mut self, feed: Option<MonitorFeed>) -> bool {
         self.tx.push(Message::Monitor(feed.map(Box::new))).is_ok()
+    }
+
+    pub(crate) fn capture_render_state(&self, project: &mut Project) {
+        if self.effect_keys != effect_keys(project) {
+            return;
+        }
+        for (effect, plugin) in project.effects.iter_mut().zip(&self.plugins) {
+            if effect.enabled
+                && let Some(plugin) = plugin
+                && let Ok(plugin) = plugin.lock()
+                && let Ok(state) = plugin.save_state()
+            {
+                effect.render_state = Some(state.into());
+            }
+        }
     }
 
     pub fn send(&mut self, command: Command) -> bool {
@@ -1114,30 +1425,65 @@ impl Drop for Engine {
 
 fn render_offline(
     project: Project,
-    mut consume: impl FnMut(
-        &[[f32; 2]],
-        &MeterSamples,
-        &[Option<Arc<DynamicsMeter>>],
-    ) -> Result<(), AnyError>,
+    consume: impl FnMut(&[[f32; 2]], &MeterSamples, &[Option<Arc<DeviceMeter>>]) -> Result<(), AnyError>,
 ) -> Result<(), AnyError> {
     let end = project.end();
     if end <= 0.0 {
         return Err("Add a clip to the arrangement before rendering".into());
     }
     let count = (end * 60.0 / project.tempo * f64::from(EXPORT_RATE)).ceil() as usize;
-    let mut graph = Graph::new(&project, EXPORT_RATE);
+    render_until(project, count, consume)
+}
+
+fn render_until(
+    project: Project,
+    count: usize,
+    consume: impl FnMut(&[[f32; 2]], &MeterSamples, &[Option<Arc<DeviceMeter>>]) -> Result<(), AnyError>,
+) -> Result<(), AnyError> {
+    offline::run(
+        project,
+        count,
+        EXPORT_RATE,
+        RenderPreferences::default(),
+        RenderMode::Automatic,
+        None,
+        consume,
+    )
+}
+
+#[cfg(test)]
+fn render_reference(
+    project: Project,
+    count: usize,
+    mut consume: impl FnMut(
+        &[[f32; 2]],
+        &MeterSamples,
+        &[Option<Arc<DeviceMeter>>],
+    ) -> Result<(), AnyError>,
+) -> Result<(), AnyError> {
+    let mut graph = Graph::offline(&project, EXPORT_RATE);
     if let Some(error) = graph.failures.first() {
         return Err(format!("VST3 offline render: {error}").into());
     }
-    let dynamics_meters = graph.dynamics_meters();
+    let device_meters = graph.device_meters();
     let snapshot = Snapshot::new(project);
+    let timing = graph.timing_plan(&snapshot.project, 0.0, snapshot.advance);
+    let latency = timing.base as usize
+        + timing.master_reserve
+        + graph
+            .matrix
+            .as_ref()
+            .map_or(0, crate::matrix::Engine::latency);
     let mut transport = Transport {
         playing: true,
         ..Transport::default()
     };
     let mut block = [[0.0; 2]; BLOCK];
-    for start in (0..count).step_by(BLOCK) {
-        let frames = &mut block[..(count - start).min(BLOCK)];
+    let total = count.saturating_add(latency);
+    let mut start = 0;
+    while start < total {
+        let end = if start < latency { latency } else { total };
+        let frames = &mut block[..(end - start).min(BLOCK)];
         let mut levels = MeterSamples::default();
         if !render_block(
             &mut transport,
@@ -1148,37 +1494,129 @@ fn render_offline(
             false,
             frames,
             None,
+            None,
         ) {
             return Err("VST3 processing failed during offline render".into());
         }
-        consume(frames, &levels, &dynamics_meters)?;
+        if start >= latency {
+            consume(frames, &levels, &device_meters)?;
+        }
+        start += frames.len();
     }
     Ok(())
 }
 
-pub fn export(project: Project, path: &Path) -> Result<(), AnyError> {
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
-    {
-        let spec = hound::WavSpec {
-            channels: 2,
-            sample_rate: EXPORT_RATE,
-            bits_per_sample: 24,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut writer = hound::WavWriter::new(std::io::BufWriter::new(temp.as_file_mut()), spec)?;
-        render_offline(project, |frames, _, _| {
-            for frame in frames {
-                for &sample in frame {
-                    writer.write_sample((sample * 8_388_607.0).round() as i32)?;
-                }
-            }
-            Ok(())
-        })?;
-        writer.finalize()?;
+#[derive(Clone, Copy)]
+pub(crate) struct AudioExport {
+    pub start: f64,
+    pub length: f64,
+    pub track: Option<usize>,
+    pub include_master: bool,
+}
+
+impl AudioExport {
+    pub(crate) fn valid(self, project: &Project) -> bool {
+        (0.0..MAX_BEAT).contains(&self.start)
+            && (crate::project::MIN_BEATS..=MAX_BEAT - self.start).contains(&self.length)
+            && self.track.is_none_or(|track| track < project.tracks.len())
     }
-    temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn export(project: Project, path: &Path, settings: AudioExport) -> Result<(), AnyError> {
+    export_configured(
+        project,
+        path,
+        settings,
+        ExportOptions::default(),
+        &RenderProgress::default(),
+    )
+}
+
+pub(crate) fn export_configured(
+    mut project: Project,
+    path: &Path,
+    settings: AudioExport,
+    options: ExportOptions,
+    progress: &RenderProgress,
+) -> Result<(), AnyError> {
+    if !settings.valid(&project)
+        || !EXPORT_RATES.contains(&options.rate)
+        || options.processing_rate == Some(0)
+        || ![16, 24, 32].contains(&options.bits)
+        || options.flac && options.bits == 32
+    {
+        return Err("Invalid export track or render range".into());
+    }
+    if let Some(selected) = settings.track {
+        for (index, track) in project.tracks.iter_mut().enumerate() {
+            track.mute = index != selected;
+            track.solo = false;
+        }
+        project.effects.retain(|effect| {
+            effect.target == selected
+                || (settings.include_master && effect.target == effects::MASTER)
+        });
+        if !settings.include_master {
+            project.master = 0.0;
+            let automation = project
+                .automation
+                .get(selected)
+                .cloned()
+                .unwrap_or_default();
+            project.automation = vec![automation];
+            let track = project.tracks.remove(selected);
+            project.tracks = vec![track];
+            for effect in &mut project.effects {
+                effect.target = 0;
+            }
+            project.inputs.clear();
+            project.bounces.clear();
+        }
+    }
+    let frames_per_beat = 60.0 / project.tempo * f64::from(options.rate);
+    let skip = (settings.start * frames_per_beat).round() as usize;
+    let end = ((settings.start + settings.length) * frames_per_beat).round() as usize;
+    if skip >= end {
+        return Err("The render range is shorter than one sample".into());
+    }
+    offline::write_export(project, path, skip, end, options, progress)
+}
+
+pub(crate) fn render_excerpt(
+    project: Project,
+    start: f64,
+    end: f64,
+    cancel: &AtomicBool,
+) -> Result<Vec<[f32; 2]>, AnyError> {
+    let frames_per_beat = 60.0 / project.tempo * f64::from(EXPORT_RATE);
+    let mut skip = (start * frames_per_beat).round() as usize;
+    let end = (end * frames_per_beat).round() as usize;
+    if end <= skip || end - skip > EXPORT_RATE as usize * 20 {
+        return Err("Select an audition excerpt up to 20 seconds".into());
+    }
+    let mut audio = Vec::with_capacity(end - skip);
+    offline::run(
+        project,
+        end,
+        EXPORT_RATE,
+        RenderPreferences::default(),
+        RenderMode::Automatic,
+        Some(cancel),
+        |frames, levels, _| {
+            if cancel.load(Relaxed) {
+                return Err("Preview cancelled".into());
+            }
+            if levels.invalid_master_samples != 0 {
+                return Err("The mix produced invalid audio during preview".into());
+            }
+            let offset = skip.min(frames.len());
+            skip -= offset;
+            audio.extend_from_slice(&frames[offset..]);
+            Ok(())
+        },
+    )?;
+    Ok(audio)
 }
 
 #[cfg(test)]
@@ -1197,6 +1635,22 @@ mod tests {
         )
     }
 
+    #[test]
+    fn audio_clip_gain_and_repitch_affect_live_and_offline_clip_rendering() {
+        let mut clip = Clip::new(
+            "Test".into(),
+            2.0,
+            Source::Audio {
+                frames: Arc::new(vec![[0.0; 2], [0.2; 2], [0.8; 2], [0.1; 2]]),
+                rate: 4,
+            },
+        );
+        assert_eq!(render_clip(&clip, None, 0.5, 120.0), [0.2; 2]);
+        clip.audio.speed = 2.0;
+        clip.audio.gain = 0.5;
+        assert_eq!(render_clip(&clip, None, 0.5, 120.0), [0.4; 2]);
+    }
+
     fn project() -> Project {
         let mut project = Project::empty();
         project.master = 0.0;
@@ -1209,6 +1663,235 @@ mod tests {
         track.slots[0] = Some(constant(0.5));
         project.tracks.push(track);
         project
+    }
+
+    #[test]
+    fn mixer_utilities_restore_and_render_trim_width_polarity_and_automation() {
+        use crate::channel_strip::{KEY, POLARITY, TRIM, WIDTH};
+        let mut project = project();
+        project.tracks[0].regions[0].clip.source = Source::Audio {
+            frames: Arc::new(vec![[0.2, -0.1]; 2 * EXPORT_RATE as usize]),
+            rate: EXPORT_RATE,
+        };
+        let render = |project, samples| {
+            let mut result = Vec::new();
+            render_until(project, samples, |frames, _, _| {
+                result.extend_from_slice(frames);
+                Ok(())
+            })
+            .unwrap();
+            result
+        };
+        let dry = render(project.clone(), 1024);
+        let utility = crate::core_library::find(KEY).unwrap();
+        let mut effect = utility.make(0);
+        project.effects = vec![effect.clone()];
+        assert_eq!(dry, render(project.clone(), 1024));
+
+        effect.controls[TRIM].value = utility.normalized(TRIM as u32, 6.0).unwrap();
+        effect.controls[WIDTH].value = utility.normalized(WIDTH as u32, 0.0).unwrap();
+        effect.controls[POLARITY].value = 1.0;
+        effect.automation.push(crate::effects::ControlAutomation {
+            id: TRIM as u32,
+            points: vec![
+                crate::project::Breakpoint {
+                    beat: 0.0,
+                    value: effect.controls[TRIM].value as f32,
+                },
+                crate::project::Breakpoint {
+                    beat: 0.5,
+                    value: 0.5,
+                },
+            ],
+        });
+        project.effects = vec![effect];
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Utilities.nouregen");
+        crate::project::save(&project, &path).unwrap();
+        let restored = crate::project::open(&path).unwrap();
+        let audio = render(restored, EXPORT_RATE as usize / 2);
+        assert_eq!(audio, render(project.clone(), audio.len()));
+        assert_eq!(audio[0][0], audio[0][1]);
+        assert!((audio[0][0] - (-0.05 * db(6.0))).abs() < 1e-6);
+        assert!((audio.last().unwrap()[0] - (-0.05)).abs() < 1e-6);
+
+        project.effects[0].controls[WIDTH].value = 1.0;
+        project.effects[0].controls[POLARITY].value = 0.0;
+        project.effects[0].automation.clear();
+        project.effects[0].controls[TRIM].value = 0.5;
+        let wide = render(project, 1)[0];
+        assert!((wide[0] - 0.35).abs() < 1e-6 && (wide[1] + 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn offline_render_compensates_stacked_matrix_latency_and_signed_track_delay() {
+        use crate::channel_strip::{DELAY, KEY};
+        let mut project = Project::empty();
+        project.master = 0.0;
+        let origin = EXPORT_RATE as usize / 20;
+        let mut source = vec![[0.0; 2]; EXPORT_RATE as usize / 5];
+        source[origin] = [0.4, -0.2];
+        let mut track = Track::new("Impulse".into(), 0, None, 0);
+        track.gain = 0.0;
+        track.regions.push(Region {
+            start: 0.0,
+            clip: Clip::new(
+                "Impulse".into(),
+                0.4,
+                Source::Audio {
+                    frames: Arc::new(source),
+                    rate: EXPORT_RATE,
+                },
+            ),
+        });
+        project.tracks.push(track);
+        let delay_device = crate::core_library::find(KEY).unwrap();
+        let matrix = crate::core_library::find(crate::matrix::COMPRESSOR).unwrap();
+        let mut processor = matrix.make(effects::MASTER);
+        processor.enabled = false;
+        let delay = delay_device.make(0);
+        project.effects = vec![processor.clone(), processor, delay];
+        for millis in [-10.0, 0.0, 10.0] {
+            project.effects[2].controls[DELAY].value =
+                delay_device.normalized(DELAY as u32, millis).unwrap();
+            let mut result = Vec::new();
+            let count = EXPORT_RATE as usize / 8;
+            render_until(project.clone(), count, |frames, _, _| {
+                result.extend_from_slice(frames);
+                Ok(())
+            })
+            .unwrap();
+            let peaks = result
+                .iter()
+                .enumerate()
+                .filter(|(_, frame)| frame[0] > 0.2)
+                .collect::<Vec<_>>();
+            assert_eq!(result.len(), count);
+            let expected = (origin as f64 + millis * f64::from(EXPORT_RATE) / 1000.0) as usize;
+            assert_eq!(peaks.len(), 1);
+            assert_eq!(peaks[0].0, expected);
+            assert!(
+                (peaks[0].1[0] - 0.4).abs() < 1e-5,
+                "{millis:+} ms: {:?}",
+                peaks[0]
+            );
+            println!(
+                "Track Delay: {millis:+.0} ms moved impulse from sample {origin} to {expected} at {EXPORT_RATE} Hz after compensation"
+            );
+        }
+
+        project.effects[2].controls[DELAY].value = 0.5;
+        let mut dry = project.tracks[0].clone();
+        dry.name = "Unprocessed".into();
+        dry.pan = 1.0;
+        project.tracks[0].pan = -1.0;
+        project.tracks.push(dry);
+        let mut eq = crate::core_library::find(crate::core_library::eq12::KEY)
+            .unwrap()
+            .make(0);
+        eq.controls[crate::core_library::eq12::OVERSAMPLE].value = 1.0;
+        project.effects.push(eq);
+        let mut samples = Vec::new();
+        render_until(project, EXPORT_RATE as usize / 8, |frames, _, _| {
+            samples.extend_from_slice(frames);
+            Ok(())
+        })
+        .unwrap();
+        for channel in 0..2 {
+            let peak = samples
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a[channel].abs().total_cmp(&b[channel].abs()))
+                .unwrap();
+            assert_eq!(peak.0, origin);
+            assert!(peak.1[channel].abs() > 0.1);
+        }
+    }
+
+    #[test]
+    fn volume_knob_floor_is_silent_and_keeps_finite_gain_distinct() {
+        let silence = crate::project::SILENT_GAIN_DB;
+        assert_eq!(db(silence), 0.0);
+        assert!(db(-60.0) > 0.0);
+        let mut project = project();
+        project.tracks[0].gain = silence;
+        project.master = silence;
+        assert!(project.validate());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Silent.nouregen");
+        crate::project::save(&project, &path).unwrap();
+        let restored = crate::project::open(&path).unwrap();
+        assert_eq!(restored.tracks[0].gain, silence);
+        assert_eq!(restored.master, silence);
+    }
+
+    #[test]
+    fn reference_has_its_own_dry_monitor_path_and_stays_out_of_export() {
+        let mut project = project();
+        project.master = -6.0;
+        project
+            .reference
+            .clips
+            .push(crate::project::ReferenceAudio {
+                name: "Reference".into(),
+                start: 0.5,
+                frames: Arc::new(vec![[0.75, -0.25]; 16]),
+                rate: 4,
+                offset: 0,
+                length: 16,
+            });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Reference.nouregen");
+        crate::project::save(&project, &path).unwrap();
+        let project = crate::project::open(&path).unwrap();
+        assert_eq!(project.reference.clips[0].name, "Reference");
+        let snapshot = Snapshot::new(project.clone());
+        let mut graph = Graph::new(&project, 4);
+        let mut transport = Transport {
+            playing: true,
+            ..Transport::default()
+        };
+        let mut program = [[0.0; 2]; 2];
+        let mut reference = [[0.0; 2]; 2];
+        let mut levels = MeterSamples::default();
+        assert!(render_block(
+            &mut transport,
+            &snapshot,
+            &mut graph,
+            4.0,
+            &mut levels,
+            true,
+            &mut program,
+            None,
+            Some(&mut reference)
+        ));
+        assert_eq!(reference, [[0.0; 2], [0.75, -0.25]]);
+        let output = MonitorOutput {
+            gain: 1.0,
+            mono: true,
+            reference: true,
+        };
+        assert_eq!(output.sample(program[1], reference[1]), [0.75, -0.25]);
+        let dimmed = MonitorOutput {
+            gain: 0.25,
+            ..output
+        };
+        assert_eq!(dimmed.sample(program[1], reference[1]), [0.1875, -0.0625]);
+        let path = dir.path().join("Mix.wav");
+        export(
+            project,
+            &path,
+            AudioExport {
+                start: 0.5,
+                length: 0.5,
+                track: None,
+                include_master: false,
+            },
+        )
+        .unwrap();
+        let mut wav = hound::WavReader::open(path).unwrap();
+        let expected = (0.2 * db(-6.0) * 8_388_607.0).round() as i32;
+        assert_eq!(wav.samples::<i32>().next().unwrap().unwrap(), expected);
     }
 
     #[test]
@@ -1229,6 +1912,56 @@ mod tests {
         transport.command(Command::Launch(0, 0), &project);
         assert_eq!(transport.locator, Some((6.0, 1.25)));
         assert_eq!(transport.slots[0].due, 1.25);
+    }
+
+    #[test]
+    fn stereo_audio_playback_reports_independent_post_fader_track_levels() {
+        let rate = EXPORT_RATE;
+        let expected = [db(-12.0), db(-24.0)];
+        let mut project = project();
+        project.tracks[0].regions[0].clip.source = Source::Audio {
+            frames: Arc::new(
+                (0..BLOCK * 2)
+                    .map(|i| {
+                        let wave = (std::f32::consts::TAU * i as f32 / 48.0).sin();
+                        expected.map(|peak| wave * peak)
+                    })
+                    .collect(),
+            ),
+            rate,
+        };
+        for (pan, mute, peaks) in [
+            (0.0, false, expected),
+            (1.0, false, [0.0, expected[1]]),
+            (0.0, true, [0.0; 2]),
+        ] {
+            project.tracks[0].pan = pan;
+            project.tracks[0].mute = mute;
+            let mut graph = Graph::offline(&project, rate);
+            let snapshot = Snapshot::new(project.clone());
+            let mut transport = Transport {
+                playing: true,
+                ..Transport::default()
+            };
+            let mut levels = MeterSamples::default();
+            let mut output = [[0.0; 2]; BLOCK];
+            assert!(render_block(
+                &mut transport,
+                &snapshot,
+                &mut graph,
+                f64::from(rate),
+                &mut levels,
+                true,
+                &mut output,
+                None,
+                None
+            ));
+            let meter = Telemetry::new();
+            levels.publish(&meter, BLOCK as f32, rate as f32);
+            for (actual, expected) in meter.track_stereo(0).into_iter().zip(peaks) {
+                assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+            }
+        }
     }
 
     #[test]
@@ -1286,6 +2019,7 @@ mod tests {
                     &mut levels,
                     false,
                     &mut block,
+                    None,
                     None
                 ));
                 assert!(block.iter().flatten().all(|sample| sample.is_finite()));
@@ -1295,6 +2029,66 @@ mod tests {
                 "silent section at {beat} beats"
             );
         }
+    }
+
+    #[test]
+    fn matrix_settings_restore_and_produce_deterministic_multitrack_audio() {
+        let mut project = crate::demo::rominimal();
+        for (key, settings) in [
+            (
+                crate::matrix::EQ,
+                &[
+                    (5, 110.0),
+                    (6, -3.0),
+                    (crate::matrix::FREEZE, 1.0),
+                    (crate::matrix::CAPTURED, 1.0),
+                    (crate::matrix::frozen_id(0, 0), 0.9),
+                ][..],
+            ),
+            (
+                crate::matrix::COMPRESSOR,
+                &[(4, -22.0), (5, 4.0), (11, 5.0)][..],
+            ),
+        ] {
+            let device = crate::core_library::find(key).unwrap();
+            let mut processor = device.make(effects::MASTER);
+            for &(id, value) in settings {
+                processor
+                    .controls
+                    .iter_mut()
+                    .find(|control| control.id == id)
+                    .unwrap()
+                    .value = device.normalized(id, value).unwrap();
+            }
+            project.effects.push(processor);
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Matrix.nouregen");
+        crate::project::save(&project, &path).unwrap();
+        let restored = crate::project::open(&path).unwrap();
+        let render = |project| {
+            let mut samples = Vec::new();
+            render_until(project, EXPORT_RATE as usize, |frames, levels, _| {
+                assert_eq!(levels.invalid_master_samples, 0);
+                samples.extend_from_slice(frames);
+                Ok(())
+            })
+            .unwrap();
+            samples
+        };
+        let processed = render(restored);
+        assert_eq!(processed, render(project.clone()));
+        project.effects.truncate(project.effects.len() - 2);
+        let dry = render(project);
+        let reject = processed
+            .iter()
+            .zip(&dry)
+            .map(|(a, b)| (a[0] - b[0]).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(reject > 0.001);
+        println!(
+            "Pasaj offline render: identical across save and reopen, finite with Matrix EQ and Compressor"
+        );
     }
 
     #[test]
@@ -1386,6 +2180,7 @@ mod tests {
             true,
             &mut samples,
             None,
+            None,
         ));
         assert!(samples[BLOCK - 1][0] > 0.0);
         assert!(samples[BLOCK - 1][0] < 0.2 * db(-6.0) * 0.8);
@@ -1427,6 +2222,7 @@ mod tests {
             &mut levels,
             true,
             &mut output,
+            None,
             None
         ));
         assert!((output[0][0] - 0.3 * db(-6.0)).abs() < 1e-6);
@@ -1557,7 +2353,13 @@ mod tests {
         project.master = -6.0;
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("Mix.wav");
-        export(project, &path).unwrap();
+        let settings = AudioExport {
+            start: 0.0,
+            length: project.end(),
+            track: None,
+            include_master: false,
+        };
+        export(project, &path, settings).unwrap();
         let mut wav = hound::WavReader::open(path).unwrap();
         assert_eq!(wav.spec().sample_rate, 48_000);
         assert_eq!(wav.spec().bits_per_sample, 24);
@@ -1566,6 +2368,59 @@ mod tests {
         assert_eq!(samples.next().unwrap().unwrap(), 0);
         let expected = (0.2 * db(-6.0) * 8_388_607.0).round() as i32;
         assert_eq!(samples.next().unwrap().unwrap(), expected);
+    }
+
+    #[test]
+    fn export_range_keeps_preroll_and_renders_the_requested_track() {
+        let mut project = project();
+        project.master = -6.0;
+        project.tracks[0].regions[0].clip.beats = 0.1;
+        let mut other = project.tracks[0].clone();
+        other.regions[0].clip = constant(0.5);
+        project.tracks.push(other);
+        let echo = crate::core_library::DEVICES
+            .iter()
+            .find(|device| device.id == "echo")
+            .unwrap();
+        project.effects.push(echo.make(0));
+        let dir = tempfile::tempdir().unwrap();
+        let read = |name: &str, settings| {
+            let path = dir.path().join(name);
+            export(project.clone(), &path, settings).unwrap();
+            hound::WavReader::open(path)
+                .unwrap()
+                .into_samples::<i32>()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        };
+        let settings = AudioExport {
+            start: 0.0,
+            length: 1.0,
+            track: Some(0),
+            include_master: false,
+        };
+        let full = read("full.wav", settings);
+        let start = 0.42;
+        let range = read(
+            "range.wav",
+            AudioExport {
+                start,
+                length: 0.4,
+                ..settings
+            },
+        );
+        let first = (start * 24_000.0).ceil() as usize * 2;
+        assert_eq!(range, full[first..first + range.len()]);
+        assert!(range.iter().any(|&sample| sample != 0));
+        assert_eq!(range.len(), 19_200);
+        let mastered = read(
+            "master.wav",
+            AudioExport {
+                include_master: true,
+                ..settings
+            },
+        );
+        assert!((f64::from(mastered[0]) / f64::from(full[0]) - f64::from(db(-6.0))).abs() < 1e-5);
     }
 
     #[test]
